@@ -332,6 +332,8 @@ public sealed class VendaClickService : IVendaClickService
         for (var tentativa = 0; tentativa < 3; tentativa++)
         {
             var idPedidoBanco = await ProximoIdAsync(conexao, "PEDIDO_CABECALHO");
+            // Sequencial próprio da tabela (último CODIGO_PEDIDO + 1), independente do ID
+            var codigoPedido = await ProximoCodigoPedidoAsync(conexao);
             var idDetalhe = await ProximoIdAsync(conexao, "PEDIDO_DETALHE");
             var idPagamento = await ProximoIdAsync(conexao, "PEDIDO_VEND_TIPO_PAGAMENTO");
 
@@ -340,14 +342,15 @@ public sealed class VendaClickService : IVendaClickService
             {
                 await using (var cmd = NovoComando("""
                     INSERT INTO PEDIDO_CABECALHO
-                    (ID, ID_PEDIDO_APP, RAZAO_CLIENTE, DATA_EMISSAO, VALOR_DESCONTO, SUB_TOTAL, VALOR_PEDIDO, VALOR_RECEBIDO,
+                    (ID, CODIGO_PEDIDO, ID_PEDIDO_APP, RAZAO_CLIENTE, DATA_EMISSAO, VALOR_DESCONTO, SUB_TOTAL, VALOR_PEDIDO, VALOR_RECEBIDO,
                      ID_EMPRESA, ID_VENDEDOR, ID_SITUACAO, ID_TIPOPEDIDO, ID_TABELA_PRECO, VALOR_PRODUTO, ID_CLIENTE, CFOP, DATA_SAIDA, OBS, VALOR_OUTROS)
                     VALUES
-                    (@Id, @IdPedidoApp, @RazaoCliente, @DataEmissao, 0, @Valor, @Valor, @Valor,
+                    (@Id, @CodigoPedido, @IdPedidoApp, @RazaoCliente, @DataEmissao, 0, @Valor, @Valor, @Valor,
                      1, 1, 8, 1, 1, @Valor, @IdCliente, 259, @DataEmissao, @Obs, 0);
                     """, conexao, (SqlTransaction)tx))
                 {
                     cmd.Parameters.AddWithValue("@Id", idPedidoBanco);
+                    cmd.Parameters.AddWithValue("@CodigoPedido", codigoPedido);
                     cmd.Parameters.AddWithValue("@IdPedidoApp", idPedidoApp > 0 ? idPedidoApp : 0);
                     cmd.Parameters.AddWithValue("@RazaoCliente", Trunc(nomeCliente, 150) ?? cnpj);
                     cmd.Parameters.AddWithValue("@DataEmissao", dataEmissao);
@@ -435,6 +438,16 @@ public sealed class VendaClickService : IVendaClickService
     {
         var proximo = await conexao.ExecuteScalarAsync<int?>(
             Cmd($"SELECT COALESCE(MAX(ID), 0) + 1 FROM {tabela} WITH (NOLOCK)"));
+        return proximo is > 0 ? proximo.Value : 1;
+    }
+
+    /// <summary>
+    /// Próximo CODIGO_PEDIDO = MAX(CODIGO_PEDIDO) + 1 em PEDIDO_CABECALHO.
+    /// </summary>
+    private static async Task<int> ProximoCodigoPedidoAsync(SqlConnection conexao)
+    {
+        var proximo = await conexao.ExecuteScalarAsync<int?>(
+            Cmd("SELECT COALESCE(MAX(CODIGO_PEDIDO), 0) + 1 FROM PEDIDO_CABECALHO WITH (NOLOCK)"));
         return proximo is > 0 ? proximo.Value : 1;
     }
 

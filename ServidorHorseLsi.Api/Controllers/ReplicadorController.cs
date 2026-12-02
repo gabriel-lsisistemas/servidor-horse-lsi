@@ -14,7 +14,7 @@ public sealed class ReplicadorController : ControllerBase
     public ReplicadorController(ICobraSaasReplicadorService replicador) => _replicador = replicador;
 
     /// <summary>
-    /// Replicacao incremental: so contratos ainda sem ID_ORIGINAL (nao enviados ao Cobra).
+    /// Replicacao incremental: contratos sem ID_ORIGINAL + clientes/parcelas com PENDENTE_COBRA = 'N'.
     /// Use inicial=true ou POST /replicador/cobra_saas/inicial para a carga completa.
     /// </summary>
     [HttpPost("cobra_saas")]

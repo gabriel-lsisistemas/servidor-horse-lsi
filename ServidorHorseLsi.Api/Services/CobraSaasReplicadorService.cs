@@ -11,9 +11,19 @@ public interface ICobraSaasReplicadorService
 {
     /// <param name="inicial">
     /// true = carga completa (inclui contratos ja com ID_ORIGINAL).
-    /// false = incremental (somente contratos ainda sem ID_ORIGINAL).
+    /// false = incremental: contratos sem ID_ORIGINAL + clientes/parcelas com PENDENTE_COBRA = 'N'.
     /// </param>
     Task<Dictionary<string, object?>> ReplicarAsync(bool inicial = false, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reenvia ao Cobra as parcelas PAGAS (ID_SITUACAO_PARCELA=2) com vencimento no intervalo de meses.
+    /// Uso: atualizar baixas feitas no Click que nao chegaram ao Cobra (ex.: out/nov).
+    /// </summary>
+    Task<Dictionary<string, object?>> ReplicarBaixasMesesAsync(
+        int ano,
+        int mesInicio,
+        int mesFim,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
@@ -54,6 +64,9 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
                 "Execute Sql/migration-cobra-ids-sqlserver.sql. Colunas ausentes: " + string.Join(", ", faltando));
         }
 
+        var temPendenteCliente = await ColunaExisteAsync(conexao, "CLIENTE", "PENDENTE_COBRA");
+        var temPendenteDetalhe = await ColunaExisteAsync(conexao, "CONTAS_DETALHE", "PENDENTE_COBRA");
+
         var anoAtual = DateTime.Today.Year;
         var contratoIds = (await conexao.QueryAsync<int>(
             Cmd(
@@ -65,14 +78,40 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
                     inicial = inicial ? 1 : 0
                 }))).ToList();
 
-        if (contratoIds.Count == 0)
+        // Incremental: clientes marcados no Click (PENDENTE_COBRA = 'N') sobem mesmo sem contrato novo
+        var clienteIdsPendentes = new List<int>();
+        if (!inicial && temPendenteCliente)
+        {
+            clienteIdsPendentes = (await conexao.QueryAsync<int>(Cmd(SqlClientesPendentesIds))).ToList();
+        }
+
+        // Incremental: parcelas marcadas 'N' (baixa/alteração) — inclui o contrato delas
+        var detalheIdsPendentes = new List<int>();
+        if (!inicial && temPendenteDetalhe)
+        {
+            detalheIdsPendentes = (await conexao.QueryAsync<int>(
+                Cmd(SqlDetalhesPendentesIds, new { situacaoPago = SituacaoPago }))).ToList();
+
+            if (detalheIdsPendentes.Count > 0)
+            {
+                var contratosDasParcelas = (await conexao.QueryAsync<int>(
+                    Cmd(SqlContratosDosDetalhes, new { ids = detalheIdsPendentes }))).ToList();
+                foreach (var id in contratosDasParcelas)
+                {
+                    if (id > 0 && !contratoIds.Contains(id))
+                        contratoIds.Add(id);
+                }
+            }
+        }
+
+        if (contratoIds.Count == 0 && clienteIdsPendentes.Count == 0)
         {
             return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
             {
                 ["status"] = "1",
                 ["erro"] = inicial
                     ? "Nenhum contrato com parcela em aberto do ano atual em diante."
-                    : "Nenhum contrato novo (sem ID_ORIGINAL) com parcela em aberto do ano atual em diante.",
+                    : "Nada pendente: sem contrato novo e sem cliente/parcela com PENDENTE_COBRA = N.",
                 ["modo"] = inicial ? "inicial" : "incremental",
                 ["contratos"] = 0,
                 ["clientes"] = 0,
@@ -80,8 +119,11 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             };
         }
 
-        var contratos = (await conexao.QueryAsync(Cmd(SqlContratos, new { ids = contratoIds }))).ToList();
-        if (contratos.Count == 0)
+        var contratos = contratoIds.Count == 0
+            ? []
+            : (await conexao.QueryAsync(Cmd(SqlContratos, new { ids = contratoIds }))).ToList();
+
+        if (contratoIds.Count > 0 && contratos.Count == 0)
         {
             return JsonRowHelper.StatusObject(
                 "2",
@@ -100,6 +142,12 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             .Where(id => id > 0)
             .Distinct()
             .ToList();
+
+        foreach (var id in clienteIdsPendentes)
+        {
+            if (id > 0 && !clienteIds.Contains(id))
+                clienteIds.Add(id);
+        }
 
         var tipoContratoIds = contratos
             .Select(r => GetInt(r, "ID_TIPO_CONTRATO"))
@@ -120,14 +168,28 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
                     temIdOriginalPlano ? SqlTiposContratoComOriginal : SqlTiposContrato,
                     new { ids = tipoContratoIds }))).ToList();
 
-        var parcelas = (await conexao.QueryAsync(Cmd(SqlParcelas, new
+        var parcelas = idsContratosExistentes.Count == 0
+            ? []
+            : (await conexao.QueryAsync(Cmd(SqlParcelas, new
+                {
+                    ids = idsContratosExistentes,
+                    anoAtual,
+                    situacaoAberto = SituacaoAberto,
+                    situacaoPago = SituacaoPago,
+                    inicial = inicial ? 1 : 0
+                }))).ToList();
+
+        // Incremental: junta detalhes marcados PENDENTE_COBRA = N que ainda nao entraram via contrato
+        if (!inicial && detalheIdsPendentes.Count > 0)
+        {
+            var idsJa = parcelas.Select(r => GetInt(r, "ID")).ToHashSet();
+            var faltandoDetalhe = detalheIdsPendentes.Where(id => !idsJa.Contains(id)).ToList();
+            if (faltandoDetalhe.Count > 0)
             {
-                ids = idsContratosExistentes,
-                anoAtual,
-                situacaoAberto = SituacaoAberto,
-                situacaoPago = SituacaoPago,
-                inicial = inicial ? 1 : 0
-            }))).ToList();
+                var extras = (await conexao.QueryAsync(Cmd(SqlParcelasPorIds, new { ids = faltandoDetalhe }))).ToList();
+                parcelas.AddRange(extras);
+            }
+        }
 
         var payloadPlanos = planos.Select(MapPlano).ToList();
         var payloadClientes = clientes.Select(MapCliente).ToList();
@@ -140,50 +202,130 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             await GravarIdsPlanoAsync(conexao, resumoPlanos.Registros);
 
         var resumoClientes = await EnviarEmLotesAsync(payloadClientes, _cobra.EnviarClientesAsync, cancellationToken);
-        await GravarIdsClienteAsync(conexao, resumoClientes.Registros);
+        await GravarIdsClienteAsync(conexao, resumoClientes.Registros, temPendenteCliente);
 
-        var resumoContratos = await EnviarEmLotesAsync(payloadContratos, _cobra.EnviarContratosAsync, cancellationToken);
+        var resumoContratos = payloadContratos.Count == 0
+            ? new CobraLoteResultado { Sucesso = true, Falhas = [], Registros = [] }
+            : await EnviarEmLotesAsync(payloadContratos, _cobra.EnviarContratosAsync, cancellationToken);
         await GravarIdsContratoAsync(conexao, resumoContratos.Registros);
 
-        // Envia parcelas so dos contratos aceitos no Cobra.
-        var contratosOk = resumoContratos.Registros
-            .Select(r => ReadMapInt(r, "id_click"))
-            .Where(id => id > 0)
-            .ToHashSet();
-
         CobraLoteResultado resumoContas;
-        if (contratosOk.Count == 0)
+        if (payloadContas.Count == 0)
         {
-            resumoContas = new CobraLoteResultado
-            {
-                Sucesso = false,
-                Erro = "Parcelas nao enviadas: nenhum contrato foi gravado no Cobra.",
-                Total = payloadContas.Count,
-                Erros = payloadContas.Count,
-                Falhas = [],
-                Registros = []
-            };
+            resumoContas = new CobraLoteResultado { Sucesso = true, Falhas = [], Registros = [] };
         }
         else
         {
-            var contasOk = payloadContas
-                .Where(c => contratosOk.Contains(Convert.ToInt32(c.GetValueOrDefault("id_click_contrato") ?? 0, CultureInfo.InvariantCulture)))
-                .ToList();
-            resumoContas = await EnviarEmLotesAsync(contasOk, _cobra.EnviarContasAsync, cancellationToken);
-            await GravarIdsContaAsync(conexao, resumoContas.Registros);
+            // Contratos aceitos nesta rodada OU ja existentes no Cobra (ID_ORIGINAL no Click)
+            var contratosOk = resumoContratos.Registros
+                .Select(r => ReadMapInt(r, "id_click"))
+                .Where(id => id > 0)
+                .ToHashSet();
+
+            foreach (var row in contratos)
+            {
+                var idClick = GetInt(row, "ID");
+                if (idClick > 0 && GetInt(row, "ID_ORIGINAL") > 0)
+                    contratosOk.Add(idClick);
+            }
+
+            if (contratosOk.Count == 0)
+            {
+                resumoContas = new CobraLoteResultado
+                {
+                    Sucesso = false,
+                    Erro = "Parcelas nao enviadas: nenhum contrato vinculado no Cobra.",
+                    Total = payloadContas.Count,
+                    Erros = payloadContas.Count,
+                    Falhas = [],
+                    Registros = []
+                };
+            }
+            else
+            {
+                var contasOk = payloadContas
+                    .Where(c => contratosOk.Contains(Convert.ToInt32(c.GetValueOrDefault("id_click_contrato") ?? 0, CultureInfo.InvariantCulture)))
+                    .ToList();
+                resumoContas = await EnviarEmLotesAsync(contasOk, _cobra.EnviarContasAsync, cancellationToken);
+                await GravarIdsContaAsync(conexao, resumoContas.Registros, temPendenteDetalhe);
+            }
         }
 
+        var falhou = Falhou(resumoPlanos, resumoClientes, resumoContratos, resumoContas);
         return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
-            ["status"] = Falhou(resumoPlanos, resumoClientes, resumoContratos, resumoContas) ? "2" : "1",
-            ["erro"] = Falhou(resumoPlanos, resumoClientes, resumoContratos, resumoContas)
+            ["status"] = falhou ? "2" : "1",
+            ["erro"] = falhou
                 ? "Alguns registros falharam. Veja planos/clientes/contratos/parcelas."
                 : "Replicacao concluida.",
             ["modo"] = inicial ? "inicial" : "incremental",
             ["ano"] = anoAtual,
+            ["clientes_pendentes_n"] = clienteIdsPendentes.Count,
+            ["parcelas_pendentes_n"] = detalheIdsPendentes.Count,
             ["planos"] = ResumoLote(resumoPlanos),
             ["clientes"] = ResumoLote(resumoClientes),
             ["contratos"] = ResumoLote(resumoContratos),
+            ["parcelas"] = ResumoLote(resumoContas)
+        };
+    }
+
+    public async Task<Dictionary<string, object?>> ReplicarBaixasMesesAsync(
+        int ano,
+        int mesInicio,
+        int mesFim,
+        CancellationToken cancellationToken = default)
+    {
+        if (ano < 2000 || mesInicio < 1 || mesInicio > 12 || mesFim < 1 || mesFim > 12 || mesFim < mesInicio)
+        {
+            return JsonRowHelper.StatusObject(
+                "2",
+                "Parametros invalidos. Use ano>=2000 e mesInicio/mesFim entre 1 e 12 (mesFim >= mesInicio).");
+        }
+
+        await using var conexao = _connections.CreateGestor();
+        await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
+
+        var dataInicio = new DateTime(ano, mesInicio, 1);
+        var dataFimExclusiva = mesFim == 12
+            ? new DateTime(ano + 1, 1, 1)
+            : new DateTime(ano, mesFim + 1, 1);
+
+        var parcelas = (await conexao.QueryAsync(Cmd(
+            SqlParcelasPagasMeses,
+            new
+            {
+                dataInicio,
+                dataFimExclusiva,
+                situacaoPago = SituacaoPago
+            }))).ToList();
+
+        if (parcelas.Count == 0)
+        {
+            return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["status"] = "1",
+                ["erro"] = "Nenhuma parcela paga no intervalo informado.",
+                ["ano"] = ano,
+                ["mes_inicio"] = mesInicio,
+                ["mes_fim"] = mesFim,
+                ["parcelas"] = ResumoLote(new CobraLoteResultado { Sucesso = true, Falhas = [], Registros = [] })
+            };
+        }
+
+        var payloadContas = parcelas.Select(MapConta).ToList();
+        var temPendenteDetalhe = await ColunaExisteAsync(conexao, "CONTAS_DETALHE", "PENDENTE_COBRA");
+        var resumoContas = await EnviarEmLotesAsync(payloadContas, _cobra.EnviarContasAsync, cancellationToken);
+        await GravarIdsContaAsync(conexao, resumoContas.Registros, temPendenteDetalhe);
+
+        return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["status"] = Falhou(resumoContas) ? "2" : "1",
+            ["erro"] = Falhou(resumoContas)
+                ? "Falha ao reenviar baixas ao Cobra."
+                : "Baixas reenviadas ao Cobra.",
+            ["ano"] = ano,
+            ["mes_inicio"] = mesInicio,
+            ["mes_fim"] = mesFim,
             ["parcelas"] = ResumoLote(resumoContas)
         };
     }
@@ -353,7 +495,10 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         }
     }
 
-    private static async Task GravarIdsClienteAsync(SqlConnection conexao, IReadOnlyList<Dictionary<string, object?>> registros)
+    private static async Task GravarIdsClienteAsync(
+        SqlConnection conexao,
+        IReadOnlyList<Dictionary<string, object?>> registros,
+        bool marcarPendenteS = false)
     {
         foreach (var item in registros)
         {
@@ -362,9 +507,24 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             if (idClick <= 0 || pessoaId <= 0)
                 continue;
 
-            await conexao.ExecuteAsync(
-                Cmd("UPDATE CLIENTE SET ID_ORIGINAL_STRING = @pessoaId WHERE ID = @idClick",
-                    new { pessoaId = pessoaId.ToString(CultureInfo.InvariantCulture), idClick }));
+            if (marcarPendenteS)
+            {
+                await conexao.ExecuteAsync(
+                    Cmd(
+                        """
+                        UPDATE CLIENTE
+                           SET ID_ORIGINAL_STRING = @pessoaId,
+                               PENDENTE_COBRA = 'S'
+                         WHERE ID = @idClick
+                        """,
+                        new { pessoaId = pessoaId.ToString(CultureInfo.InvariantCulture), idClick }));
+            }
+            else
+            {
+                await conexao.ExecuteAsync(
+                    Cmd("UPDATE CLIENTE SET ID_ORIGINAL_STRING = @pessoaId WHERE ID = @idClick",
+                        new { pessoaId = pessoaId.ToString(CultureInfo.InvariantCulture), idClick }));
+            }
         }
     }
 
@@ -384,47 +544,125 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
     }
 
     /// <summary>
-    /// Cobra SaaS tem uma linha em conta por parcela. No Click, grava conta.id em ID_ORIGINAL
-    /// nas tres tabelas ligadas: PARCELAS (cabecalho) → DETALHE (parcela) → PAGAMENTO (baixa).
+    /// Cobra SaaS tem uma linha em conta por parcela. No Click, grava conta.id em
+    /// CONTAS_DETALHE.ID_ORIGINAL (e PAGAMENTO). CONTAS_PARCELAS so e atualizado quando
+    /// o cabecalho tem 1 unico detalhe — com 12 parcelas (renovacao) o trigger do Click
+    /// estoura SQL 512 (subquery com mais de 1 valor).
     /// id_click = CONTAS_DETALHE.ID enviado na replicacao.
     /// </summary>
     private static CommandDefinition Cmd(string sql, object? param = null) =>
         new(sql, param, commandTimeout: SqlTimeoutSegundos, cancellationToken: CancellationToken.None);
 
-    private static async Task GravarIdsContaAsync(SqlConnection conexao, IReadOnlyList<Dictionary<string, object?>> registros)
+    private async Task GravarIdsContaAsync(
+        SqlConnection conexao,
+        IReadOnlyList<Dictionary<string, object?>> registros,
+        bool marcarPendenteS = false)
     {
         var pares = registros
             .Select(item => (idDetalhe: ReadMapInt(item, "id_click"), contaCobraId: ReadMapInt(item, "conta_id")))
             .Where(p => p.idDetalhe > 0 && p.contaCobraId > 0)
             .ToList();
 
-        const int lote = 200;
-        for (var i = 0; i < pares.Count; i += lote)
+        // Um a um: triggers do Click (SQL 512) quebram UPDATE em lote multi-linha
+        foreach (var (idDetalhe, contaCobraId) in pares)
         {
-            var chunk = pares.Skip(i).Take(lote).ToList();
-            var valores = string.Join(",", chunk.Select(p => $"({p.idDetalhe},{p.contaCobraId})"));
-            await conexao.ExecuteAsync(
-                Cmd(
-                    $"""
-                    IF OBJECT_ID('tempdb..#map_conta') IS NOT NULL DROP TABLE #map_conta;
-                    CREATE TABLE #map_conta (idDetalhe int, contaCobraId int);
-                    INSERT INTO #map_conta (idDetalhe, contaCobraId) VALUES {valores};
+            try
+            {
+                if (marcarPendenteS)
+                {
+                    await conexao.ExecuteAsync(
+                        Cmd(
+                            """
+                            UPDATE CONTAS_DETALHE
+                               SET ID_ORIGINAL = @contaCobraId,
+                                   PENDENTE_COBRA = 'S'
+                             WHERE ID = @idDetalhe
+                            """,
+                            new { contaCobraId, idDetalhe }));
+                }
+                else
+                {
+                    await conexao.ExecuteAsync(
+                        Cmd(
+                            "UPDATE CONTAS_DETALHE SET ID_ORIGINAL = @contaCobraId WHERE ID = @idDetalhe",
+                            new { contaCobraId, idDetalhe }));
+                }
+            }
+            catch (SqlException ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "GravarIdsConta: falha ao gravar ID_ORIGINAL no CONTAS_DETALHE {IdDetalhe} (conta Cobra {ContaId}).",
+                    idDetalhe,
+                    contaCobraId);
+                continue;
+            }
 
-                    UPDATE d SET d.ID_ORIGINAL = m.contaCobraId
-                    FROM CONTAS_DETALHE d
-                    INNER JOIN #map_conta m ON m.idDetalhe = d.ID;
+            // Cabecalho com varias parcelas: nao atualiza CONTAS_PARCELAS (trigger SQL 512)
+            try
+            {
+                await conexao.ExecuteAsync(
+                    Cmd(
+                        """
+                        UPDATE p
+                           SET p.ID_ORIGINAL = @contaCobraId
+                          FROM CONTAS_PARCELAS p
+                         INNER JOIN CONTAS_DETALHE d ON d.ID_CONTAS_PARCELAS = p.ID
+                         WHERE d.ID = @idDetalhe
+                           AND (
+                                 SELECT COUNT(*)
+                                   FROM CONTAS_DETALHE d2 WITH (NOLOCK)
+                                  WHERE d2.ID_CONTAS_PARCELAS = p.ID
+                               ) = 1
+                        """,
+                        new { contaCobraId, idDetalhe }));
+            }
+            catch (SqlException ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "GravarIdsConta: pulou CONTAS_PARCELAS para detalhe {IdDetalhe} (trigger/SQL).",
+                    idDetalhe);
+            }
 
-                    UPDATE p SET p.ID_ORIGINAL = m.contaCobraId
-                    FROM CONTAS_PARCELAS p
-                    INNER JOIN CONTAS_DETALHE d ON d.ID_CONTAS_PARCELAS = p.ID
-                    INNER JOIN #map_conta m ON m.idDetalhe = d.ID;
+            // Um pagamento por vez: trigger do Click (SQL 512) quebra UPDATE multi-linha
+            try
+            {
+                var idsPagamento = (await conexao.QueryAsync<int>(
+                    Cmd(
+                        "SELECT ID FROM CONTAS_PAGAMENTO WITH (NOLOCK) WHERE ID_CONTAS_DETALHES = @idDetalhe ORDER BY ID",
+                        new { idDetalhe }))).ToList();
 
-                    UPDATE pg SET pg.ID_ORIGINAL = m.contaCobraId
-                    FROM CONTAS_PAGAMENTO pg
-                    INNER JOIN #map_conta m ON m.idDetalhe = pg.ID_CONTAS_DETALHES;
-
-                    DROP TABLE #map_conta;
-                    """));
+                foreach (var idPagamento in idsPagamento)
+                {
+                    try
+                    {
+                        await conexao.ExecuteAsync(
+                            Cmd(
+                                """
+                                UPDATE CONTAS_PAGAMENTO
+                                   SET ID_ORIGINAL = @contaCobraId
+                                 WHERE ID = @idPagamento
+                                """,
+                                new { contaCobraId, idPagamento }));
+                    }
+                    catch (SqlException exPag)
+                    {
+                        _logger.LogWarning(
+                            exPag,
+                            "GravarIdsConta: pulou CONTAS_PAGAMENTO ID={IdPagamento} do detalhe {IdDetalhe} (trigger/SQL).",
+                            idPagamento,
+                            idDetalhe);
+                    }
+                }
+            }
+            catch (SqlException ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "GravarIdsConta: falha ao gravar ID_ORIGINAL no CONTAS_PAGAMENTO do detalhe {IdDetalhe}.",
+                    idDetalhe);
+            }
         }
     }
 
@@ -531,6 +769,59 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         return Convert.ToInt32(value, CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Click marca PENDENTE_COBRA = 'N' ao criar/alterar; replicador grava 'S' apos sucesso.</summary>
+    private const string SqlClientesPendentesIds = """
+        SELECT c.ID
+        FROM CLIENTE c WITH (NOLOCK)
+        WHERE c.PENDENTE_COBRA = 'N'
+        """;
+
+    private const string SqlDetalhesPendentesIds = """
+        SELECT d.ID
+        FROM CONTAS_DETALHE d WITH (NOLOCK)
+        INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        WHERE d.PENDENTE_COBRA = 'N'
+          AND ISNULL(p.CANCELADO, 'N') <> 'S'
+          AND ISNULL(d.CANCELADO, 'N') <> 'S'
+          AND p.TIPO = 'R'
+        """;
+
+    private const string SqlContratosDosDetalhes = """
+        SELECT DISTINCT p.ID_CONTRATO
+        FROM CONTAS_DETALHE d WITH (NOLOCK)
+        INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        WHERE d.ID IN @ids
+          AND p.ID_CONTRATO IS NOT NULL
+        """;
+
+    private const string SqlParcelasPorIds = """
+        SELECT
+            d.ID,
+            d.ID_ORIGINAL,
+            p.ID_CONTRATO,
+            p.ID_PESSOA,
+            p.TIPO,
+            p.ID_TIPO_PAGAMENTO,
+            d.ID_SITUACAO_PARCELA,
+            d.NUMERO_PARCELA,
+            d.DATA_VENCIMENTO,
+            p.DATA_LANCAMENTO,
+            d.DATA_PAGAMENTO,
+            d.VALOR,
+            d.VALOR_PAGO,
+            d.VALOR_JUROS,
+            d.VALOR_MULTA,
+            d.HISTORICO_DETALHE,
+            p.HISTORICO,
+            d.LINK_BOLETO,
+            d.NUM_COB_BOLETO,
+            d.NOSSO_NUMERO,
+            d.CANCELADO
+        FROM CONTAS_DETALHE d WITH (NOLOCK)
+        INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        WHERE d.ID IN @ids
+        """;
+
     private const string SqlContratosElegiveis = """
         SELECT DISTINCT p.ID_CONTRATO
         FROM CONTAS_PARCELAS p WITH (NOLOCK)
@@ -610,23 +901,47 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
           AND ISNULL(p.CANCELADO, 'N') <> 'S'
           AND ISNULL(d.CANCELADO, 'N') <> 'S'
           AND YEAR(ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO)) >= @anoAtual
-          AND (@inicial = 1 OR d.ID_ORIGINAL IS NULL)
+          AND d.ID_SITUACAO_PARCELA IN (@situacaoAberto, @situacaoPago)
+          -- Incremental: novas (sem ID_ORIGINAL) OU pagas (para o Cobra baixar status 2)
           AND (
-                d.ID_SITUACAO_PARCELA = @situacaoAberto
-                OR (
-                    YEAR(d.DATA_VENCIMENTO) = @anoAtual
-                    AND d.ID_SITUACAO_PARCELA = @situacaoPago
-                    AND EXISTS (
-                        SELECT 1
-                        FROM CONTAS_DETALHE d2
-                        INNER JOIN CONTAS_PARCELAS p2 ON p2.ID = d2.ID_CONTAS_PARCELAS
-                        WHERE p2.ID_CONTRATO = p.ID_CONTRATO
-                          AND ISNULL(d2.CANCELADO, 'N') <> 'S'
-                          AND d2.ID_SITUACAO_PARCELA = @situacaoAberto
-                          AND YEAR(d2.DATA_VENCIMENTO) > @anoAtual
-                    )
-                )
+                @inicial = 1
+                OR d.ID_ORIGINAL IS NULL
+                OR d.ID_SITUACAO_PARCELA = @situacaoPago
           )
+        ORDER BY p.ID_CONTRATO, d.NUMERO_PARCELA, d.ID
+        """;
+
+    private const string SqlParcelasPagasMeses = """
+        SELECT
+            d.ID,
+            d.ID_ORIGINAL,
+            p.ID_CONTRATO,
+            p.ID_PESSOA,
+            p.TIPO,
+            p.ID_TIPO_PAGAMENTO,
+            d.ID_SITUACAO_PARCELA,
+            d.NUMERO_PARCELA,
+            d.DATA_VENCIMENTO,
+            p.DATA_LANCAMENTO,
+            d.DATA_PAGAMENTO,
+            d.VALOR,
+            d.VALOR_PAGO,
+            d.VALOR_JUROS,
+            d.VALOR_MULTA,
+            d.HISTORICO_DETALHE,
+            p.HISTORICO,
+            d.LINK_BOLETO,
+            d.NUM_COB_BOLETO,
+            d.NOSSO_NUMERO,
+            d.CANCELADO
+        FROM CONTAS_DETALHE d WITH (NOLOCK)
+        INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        WHERE p.ID_CONTRATO IS NOT NULL
+          AND ISNULL(p.CANCELADO, 'N') <> 'S'
+          AND ISNULL(d.CANCELADO, 'N') <> 'S'
+          AND d.ID_SITUACAO_PARCELA = @situacaoPago
+          AND ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO) >= @dataInicio
+          AND ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO) < @dataFimExclusiva
         ORDER BY p.ID_CONTRATO, d.NUMERO_PARCELA, d.ID
         """;
 }

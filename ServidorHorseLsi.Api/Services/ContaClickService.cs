@@ -11,6 +11,14 @@ public interface IContaClickService
     Task<Dictionary<string, object?>> AtualizaParcelasDoCobraAsync(
         JsonDocument? body,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Consulta no Click se parcelas estão baixadas (ID_SITUACAO_PARCELA=2),
+    /// por CONTAS_DETALHE.ID (id_click) e/ou ID_ORIGINAL (id da conta no Cobra).
+    /// </summary>
+    Task<Dictionary<string, object?>> ConsultarSituacaoParcelasAsync(
+        JsonDocument? body,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -30,6 +38,200 @@ public sealed class ContaClickService : IContaClickService
     {
         _connections = connections;
         _logger = logger;
+    }
+
+    public async Task<Dictionary<string, object?>> ConsultarSituacaoParcelasAsync(
+        JsonDocument? body,
+        CancellationToken cancellationToken = default)
+    {
+        if (body is null)
+            return JsonRowHelper.StatusObject("2", "Body JSON obrigatorio.");
+
+        var root = body.RootElement;
+        if (root.TryGetProperty("data", out var dataEl) && dataEl.ValueKind == JsonValueKind.Object)
+            root = dataEl;
+
+        var idsClick = ReadIntList(root, "ids_click", "id_click");
+        var idsOriginais = ReadIntList(root, "ids_originais", "ids_cobra", "conta_ids");
+
+        if (idsClick.Count == 0 && idsOriginais.Count == 0)
+            return JsonRowHelper.StatusObject("2", "Informe ids_click e/ou ids_originais.");
+
+        await using var conexao = _connections.CreateGestor();
+        await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
+
+        var colunas = new ColumnCache(conexao);
+        await colunas.LoadAsync("CONTAS_DETALHE");
+        var temIdOriginal = colunas.Existe("CONTAS_DETALHE", "ID_ORIGINAL");
+        var temDataPagamento = colunas.Existe("CONTAS_DETALHE", "DATA_PAGAMENTO");
+
+        var porClick = new Dictionary<int, Dictionary<string, object?>>();
+        var porOriginal = new Dictionary<int, Dictionary<string, object?>>();
+
+        if (idsClick.Count > 0)
+        {
+            var colOriginal = temIdOriginal ? "d.ID_ORIGINAL" : "CAST(NULL AS INT) AS ID_ORIGINAL";
+            var colPagamento = temDataPagamento ? "d.DATA_PAGAMENTO" : "CAST(NULL AS DATETIME) AS DATA_PAGAMENTO";
+            var sqlClick = $"""
+                SELECT d.ID, d.ID_SITUACAO_PARCELA, d.CANCELADO, {colOriginal}, {colPagamento}
+                  FROM CONTAS_DETALHE d WITH (NOLOCK)
+                 WHERE d.ID IN @ids
+                """;
+
+            var rows = await conexao.QueryAsync(sqlClick, new { ids = idsClick });
+
+            foreach (var row in rows)
+            {
+                var item = MontarSituacaoParcela(row);
+                var id = Convert.ToInt32(item["id_click"] ?? 0);
+                if (id > 0)
+                    porClick[id] = item;
+            }
+        }
+
+        if (temIdOriginal && idsOriginais.Count > 0)
+        {
+            var colPagamento = temDataPagamento ? "d.DATA_PAGAMENTO" : "CAST(NULL AS DATETIME) AS DATA_PAGAMENTO";
+            var sqlOrig = $"""
+                SELECT d.ID, d.ID_ORIGINAL, d.ID_SITUACAO_PARCELA, d.CANCELADO, {colPagamento}
+                  FROM CONTAS_DETALHE d WITH (NOLOCK)
+                 WHERE d.ID_ORIGINAL IN @ids
+                """;
+
+            var rows = await conexao.QueryAsync(sqlOrig, new { ids = idsOriginais });
+
+            foreach (var row in rows)
+            {
+                var item = MontarSituacaoParcela(row);
+                var idOrig = Convert.ToInt32(item["id_original"] ?? 0);
+                if (idOrig > 0)
+                    porOriginal[idOrig] = item;
+            }
+        }
+
+        var lista = new List<Dictionary<string, object?>>();
+        var vistos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var id in idsClick)
+        {
+            if (porClick.TryGetValue(id, out var item))
+            {
+                var key = "c:" + item["id_click"];
+                if (vistos.Add(key))
+                    lista.Add(item);
+            }
+            else
+            {
+                lista.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["id_click"] = id,
+                    ["id_original"] = null,
+                    ["encontrada"] = false,
+                    ["baixada"] = false,
+                    ["situacao"] = null,
+                    ["data_pagamento"] = null,
+                    ["cancelado"] = null,
+                });
+            }
+        }
+
+        foreach (var id in idsOriginais)
+        {
+            if (porOriginal.TryGetValue(id, out var item))
+            {
+                var key = "c:" + item["id_click"];
+                if (vistos.Add(key))
+                    lista.Add(item);
+            }
+            else if (!lista.Any(x => Convert.ToInt32(x.GetValueOrDefault("id_original") ?? 0) == id))
+            {
+                lista.Add(new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["id_click"] = null,
+                    ["id_original"] = id,
+                    ["encontrada"] = false,
+                    ["baixada"] = false,
+                    ["situacao"] = null,
+                    ["data_pagamento"] = null,
+                    ["cancelado"] = null,
+                });
+            }
+        }
+
+        return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["status"] = "1",
+            ["total"] = lista.Count,
+            ["baixadas"] = lista.Count(x => x.TryGetValue("baixada", out var b) && b is true),
+            ["parcelas"] = lista,
+        };
+    }
+
+    private static Dictionary<string, object?> MontarSituacaoParcela(object row)
+    {
+        var dict = JsonRowHelper.ToLowerDictionary(row);
+        var idClick = dict.TryGetValue("id", out var idVal) && idVal is not null
+            ? Convert.ToInt32(idVal, CultureInfo.InvariantCulture)
+            : 0;
+        var idOriginal = dict.TryGetValue("id_original", out var origVal) && origVal is not null && origVal is not DBNull
+            ? Convert.ToInt32(origVal, CultureInfo.InvariantCulture)
+            : 0;
+        var situacao = dict.TryGetValue("id_situacao_parcela", out var sitVal) && sitVal is not null
+            ? Convert.ToInt32(sitVal, CultureInfo.InvariantCulture)
+            : 0;
+        var cancelado = dict.TryGetValue("cancelado", out var cancVal)
+            ? Convert.ToString(cancVal, CultureInfo.InvariantCulture)?.Trim().ToUpperInvariant()
+            : null;
+        var dataPag = dict.TryGetValue("data_pagamento", out var dtVal) && dtVal is DateTime dt
+            ? dt.ToString("yyyy-MM-dd")
+            : (dtVal is not null && dtVal is not DBNull
+                ? Convert.ToDateTime(dtVal, CultureInfo.InvariantCulture).ToString("yyyy-MM-dd")
+                : null);
+
+        var baixada = situacao == SituacaoPago
+            || !string.IsNullOrEmpty(dataPag);
+
+        return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["id_click"] = idClick > 0 ? idClick : null,
+            ["id_original"] = idOriginal > 0 ? idOriginal : null,
+            ["encontrada"] = true,
+            ["baixada"] = baixada,
+            ["situacao"] = situacao,
+            ["data_pagamento"] = dataPag,
+            ["cancelado"] = cancelado,
+        };
+    }
+
+    private static List<int> ReadIntList(JsonElement root, params string[] names)
+    {
+        var result = new List<int>();
+        foreach (var name in names)
+        {
+            if (!TryGetProperty(root, name, out var el))
+                continue;
+
+            if (el.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in el.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var n) && n > 0)
+                        result.Add(n);
+                    else if (int.TryParse(item.ToString(), NumberStyles.Any, CultureInfo.InvariantCulture, out n) && n > 0)
+                        result.Add(n);
+                }
+            }
+            else if (el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out var single) && single > 0)
+            {
+                result.Add(single);
+            }
+            else if (int.TryParse(el.ToString(), NumberStyles.Any, CultureInfo.InvariantCulture, out single) && single > 0)
+            {
+                result.Add(single);
+            }
+        }
+
+        return result.Distinct().ToList();
     }
 
     public async Task<Dictionary<string, object?>> AtualizaParcelasDoCobraAsync(
@@ -84,8 +286,54 @@ public sealed class ContaClickService : IContaClickService
 
         try
         {
+            // forma_pagamento_id do contrato no Cobra = CONTRATOS.ID_MODALIDADE_PLANO
+            var formaPagamento = ReadInt(root, "forma_pagamento_id", "ID_MODALIDADE_PLANO");
+            if (formaPagamento > 0)
+            {
+                await conexao.ExecuteAsync(
+                    "UPDATE CONTRATOS SET ID_MODALIDADE_PLANO = @formaPagamento WHERE ID = @id",
+                    new { formaPagamento, id = idClickContrato },
+                    tx);
+            }
+
             var idsPreservar = await ColetarIdsPreservarAsync(conexao, tx, idClickContrato, parcelas);
             apagadas = await ApagarParcelasAbertasAsync(conexao, tx, idClickContrato, idsPreservar);
+
+            var numeroDocumento = ReadString(root, "numero_documento", "NUMERO_DOCUMENTO");
+            if (string.IsNullOrWhiteSpace(numeroDocumento))
+            {
+                foreach (var p in parcelas)
+                {
+                    numeroDocumento = ReadString(p, "numero_documento", "NUMERO_DOCUMENTO");
+                    if (!string.IsNullOrWhiteSpace(numeroDocumento))
+                        break;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(numeroDocumento))
+                numeroDocumento = $"Contrato {idClickContrato}";
+
+            var cabecalho = new CabecalhoParcelas
+            {
+                Id = await LocalizarCabecalhoAsync(conexao, tx, idClickContrato),
+                NumeroDocumento = Trunc(numeroDocumento!, 50)
+            };
+
+            // Cabeçalho já existente: grava/atualiza NUMERO_DOCUMENTO (antes ficava null)
+            if (cabecalho.Id > 0
+                && !string.IsNullOrWhiteSpace(cabecalho.NumeroDocumento)
+                && colunas.Existe("CONTAS_PARCELAS", "NUMERO_DOCUMENTO"))
+            {
+                await UpdateAsync(
+                    conexao,
+                    tx,
+                    colunas,
+                    "CONTAS_PARCELAS",
+                    cabecalho.Id,
+                    new Dictionary<string, object?>
+                    {
+                        ["NUMERO_DOCUMENTO"] = cabecalho.NumeroDocumento
+                    });
+            }
 
             foreach (var parcela in parcelas)
             {
@@ -96,6 +344,7 @@ public sealed class ContaClickService : IContaClickService
                     idClickContrato,
                     idPessoa,
                     tipoPagamento,
+                    cabecalho,
                     parcela));
             }
 
@@ -107,6 +356,8 @@ public sealed class ContaClickService : IContaClickService
             _logger.LogError(ex, "Falha ao gravar parcelas Cobra no Click contrato {Id}", idClickContrato);
             return JsonRowHelper.StatusObject("2", "Falha ao gravar parcelas no Click: " + ex.Message);
         }
+
+        await AtualizarAutoIncParcelasAsync(conexao);
 
         return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
@@ -199,16 +450,20 @@ public sealed class ContaClickService : IContaClickService
             new { idsDetalhe },
             tx);
 
-        await conexao.ExecuteAsync(
-            """
-            DELETE FROM CONTAS_PARCELAS
-            WHERE ID IN @idsParcelas
-              AND NOT EXISTS (
-                  SELECT 1 FROM CONTAS_DETALHE d WHERE d.ID_CONTAS_PARCELAS = CONTAS_PARCELAS.ID
-              )
-            """,
-            new { idsParcelas },
-            tx);
+        // Um por vez: a trigger TGR_CONTAS_PARCELAS só aceita uma linha por comando
+        foreach (var idParcelas in idsParcelas)
+        {
+            await conexao.ExecuteAsync(
+                """
+                DELETE FROM CONTAS_PARCELAS
+                WHERE ID = @idParcelas
+                  AND NOT EXISTS (
+                      SELECT 1 FROM CONTAS_DETALHE d WHERE d.ID_CONTAS_PARCELAS = CONTAS_PARCELAS.ID
+                  )
+                """,
+                new { idParcelas },
+                tx);
+        }
 
         return idsDetalhe.Length;
     }
@@ -220,6 +475,7 @@ public sealed class ContaClickService : IContaClickService
         int idContrato,
         int idPessoa,
         int? tipoPagamento,
+        CabecalhoParcelas cabecalho,
         JsonElement parcela)
     {
         var contaId = ReadInt(parcela, "conta_id", "ID_ORIGINAL", "id_cobra");
@@ -233,21 +489,23 @@ public sealed class ContaClickService : IContaClickService
         var cancelar = canceladoPayload is "S" or "1"
             || statusCobra is 3 or 4;
         var preservar = ReadBool(parcela, "preservar");
-        var situacao = statusCobra == SituacaoPago && !cancelar ? SituacaoPago : SituacaoAberto;
+        // Click atualiza baixa sozinho — sempre grava CONTAS_DETALHE como aberto (1)
+        var situacao = SituacaoAberto;
 
         if (cancelar)
             return ResultadoParcela(contaId, 0, "ignorado");
 
         var vencimento = ReadDate(parcela, "dt_vencimento", "DATA_VENCIMENTO") ?? DateTime.Today;
         var emissao = ReadDate(parcela, "dt_emissao", "DATA_LANCAMENTO") ?? vencimento;
-        var pagamento = ReadDate(parcela, "dt_pagamento", "DATA_PAGAMENTO");
         var valor = ReadDecimal(parcela, "valor", "VALOR") ?? 0m;
-        var valorPago = ReadDecimal(parcela, "valor_pago", "VALOR_PAGO") ?? 0m;
         var valorJuros = ReadDecimal(parcela, "valor_juros", "VALOR_JUROS") ?? 0m;
         var valorMulta = ReadDecimal(parcela, "valor_multa", "VALOR_MULTA") ?? 0m;
         var historico = ReadString(parcela, "obs", "HISTORICO_DETALHE", "HISTORICO") ?? "";
         var link = ReadString(parcela, "link_pagamento", "LINK_BOLETO");
         var idCobranca = ReadString(parcela, "id_cobranca", "NUM_COB_BOLETO", "NOSSO_NUMERO");
+        var numeroDocParcela = ReadString(parcela, "numero_documento", "NUMERO_DOCUMENTO");
+        if (!string.IsNullOrWhiteSpace(numeroDocParcela) && string.IsNullOrWhiteSpace(cabecalho.NumeroDocumento))
+            cabecalho.NumeroDocumento = Trunc(numeroDocParcela!, 50);
 
         var existente = await LocalizarDetalheAsync(
             conexao, tx, idContrato, contaId, idDetalhePayload, vencimento);
@@ -259,7 +517,18 @@ public sealed class ContaClickService : IContaClickService
 
             if (preservar || situacaoExistente == SituacaoPago)
             {
-                await AplicarIntegradoNAsync(conexao, tx, colunas, "CONTAS_DETALHE", idExistente);
+                var camposDetalhe = new Dictionary<string, object?>();
+                if (situacaoExistente != SituacaoPago)
+                    camposDetalhe["NUMERO_PARCELA"] = numero;
+                if (situacaoExistente != SituacaoPago && !string.IsNullOrWhiteSpace(link))
+                {
+                    camposDetalhe["LINK_BOLETO"] = link;
+                    if (!string.IsNullOrWhiteSpace(idCobranca))
+                        camposDetalhe["NUM_COB_BOLETO"] = Trunc(idCobranca, 80);
+                }
+                AdicionarIntegradoN(camposDetalhe, colunas, "CONTAS_DETALHE");
+                if (camposDetalhe.Count > 0)
+                    await UpdateAsync(conexao, tx, colunas, "CONTAS_DETALHE", idExistente, camposDetalhe);
                 var idParc = GetDynamicInt(existente, "ID_CONTAS_PARCELAS");
                 if (idParc > 0)
                     await AplicarIntegradoNAsync(conexao, tx, colunas, "CONTAS_PARCELAS", idParc);
@@ -271,20 +540,54 @@ public sealed class ContaClickService : IContaClickService
             }
         }
 
-        var idParcelas = await NextIdAsync(conexao, tx, "CONTAS_PARCELAS");
+        // Todas as parcelas do contrato ficam como detalhes de um único cabeçalho (CONTAS_PARCELAS)
+        if (cabecalho.Id <= 0)
+        {
+            cabecalho.Id = await NextIdAsync(conexao, tx, "CONTAS_PARCELAS");
+            await InsertParcelasAsync(
+                conexao, tx, colunas, cabecalho.Id, idContrato, idPessoa, tipoPagamento,
+                emissao, vencimento, historico, cabecalho.NumeroDocumento, 0, false);
+        }
+
+        var idParcelas = cabecalho.Id;
         var idDetalhe = await NextIdAsync(conexao, tx, "CONTAS_DETALHE");
-        await InsertParcelasAsync(
-            conexao, tx, colunas, idParcelas, idContrato, idPessoa, tipoPagamento,
-            emissao, vencimento, historico, contaId, false);
         await InsertDetalheAsync(
             conexao, tx, colunas, idDetalhe, idParcelas, numero, situacao, vencimento,
-            pagamento, valor, valorPago, valorJuros, valorMulta, historico, link,
+            pagamento: null, valor, valorPago: 0m, valorJuros, valorMulta, historico, link,
             idCobranca, contaId, false);
 
-        if (situacao == SituacaoPago)
-            await GarantirPagamentoAsync(conexao, tx, colunas, idDetalhe, pagamento ?? DateTime.Today, valorPago, valorJuros, valorMulta, contaId);
-
         return ResultadoParcela(contaId, idDetalhe, "criado");
+    }
+
+    private sealed class CabecalhoParcelas
+    {
+        public int Id { get; set; }
+        public string? NumeroDocumento { get; set; }
+    }
+
+    /// <summary>
+    /// Cabeçalho (CONTAS_PARCELAS) onde entram os detalhes do contrato: o mais recente que já tem
+    /// detalhes; sem nenhum, o mais recente não cancelado. 0 = criar.
+    /// </summary>
+    private static async Task<int> LocalizarCabecalhoAsync(
+        SqlConnection conexao,
+        SqlTransaction tx,
+        int idContrato)
+    {
+        var id = await conexao.ExecuteScalarAsync<int?>(
+            """
+            SELECT TOP 1 p.ID
+            FROM CONTAS_PARCELAS p
+            WHERE p.ID_CONTRATO = @idContrato
+              AND ISNULL(p.CANCELADO, 'N') <> 'S'
+            ORDER BY
+              CASE WHEN EXISTS (SELECT 1 FROM CONTAS_DETALHE d WHERE d.ID_CONTAS_PARCELAS = p.ID) THEN 0 ELSE 1 END,
+              p.ID DESC
+            """,
+            new { idContrato },
+            tx);
+
+        return id ?? 0;
     }
 
     private static async Task<dynamic?> LocalizarDetalheAsync(
@@ -357,6 +660,7 @@ public sealed class ContaClickService : IContaClickService
         DateTime emissao,
         DateTime vencimento,
         string historico,
+        string? numeroDocumento,
         int contaId,
         bool cancelar)
     {
@@ -371,6 +675,9 @@ public sealed class ContaClickService : IContaClickService
             ["HISTORICO"] = Trunc(historico, 255),
             ["CANCELADO"] = cancelar ? "S" : "N"
         };
+        if (!string.IsNullOrWhiteSpace(numeroDocumento) && colunas.Existe("CONTAS_PARCELAS", "NUMERO_DOCUMENTO"))
+            campos["NUMERO_DOCUMENTO"] = Trunc(numeroDocumento!, 50);
+        AdicionarClassificacaoPadrao(campos);
         if (tipoPagamento is > 0)
             campos["ID_TIPO_PAGAMENTO"] = tipoPagamento.Value;
         if (contaId > 0)
@@ -398,10 +705,19 @@ public sealed class ContaClickService : IContaClickService
             ["HISTORICO"] = Trunc(historico, 255),
             ["CANCELADO"] = cancelar ? "S" : "N"
         };
+        AdicionarClassificacaoPadrao(campos);
         if (contaId > 0)
             campos["ID_ORIGINAL"] = contaId;
         AdicionarIntegradoN(campos, colunas, "CONTAS_PARCELAS");
         await UpdateAsync(conexao, tx, colunas, "CONTAS_PARCELAS", id, campos);
+    }
+
+    // Empresa, plano de contas e centro de custo fixos do Click
+    private static void AdicionarClassificacaoPadrao(Dictionary<string, object?> campos)
+    {
+        campos["ID_EMPRESA"] = 1;
+        campos["ID_PLANO_CONTA"] = 1;
+        campos["ID_CENTRO_CUSTO"] = 1;
     }
 
     private async Task InsertDetalheAsync(
@@ -528,7 +844,7 @@ public sealed class ContaClickService : IContaClickService
                 if (!colunas.Existe("CONTAS_PAGAMENTO", kv.Key))
                     continue;
                 sets.Add($"{kv.Key} = @{kv.Key}");
-                param.Add(kv.Key, kv.Value ?? (object)DBNull.Value);
+                param.Add(kv.Key, kv.Value is DBNull ? null : kv.Value);
             }
 
             if (sets.Count == 0)
@@ -579,6 +895,10 @@ public sealed class ContaClickService : IContaClickService
         ColumnCache colunas,
         string tabela)
     {
+        // Veio do Cobra: 'S' = ja sincronizado (nao reenviar). Click usa 'N' para marcar pendencia.
+        if (colunas.Existe(tabela, "PENDENTE_COBRA"))
+            campos["PENDENTE_COBRA"] = "S";
+
         if (!colunas.Existe(tabela, "INTEGRADO"))
             return;
 
@@ -601,7 +921,7 @@ public sealed class ContaClickService : IContaClickService
         var names = validos.Select(kv => kv.Key).ToList();
         var param = new DynamicParameters();
         foreach (var kv in validos)
-            param.Add(kv.Key, kv.Value ?? (object)DBNull.Value);
+            param.Add(kv.Key, kv.Value is DBNull ? null : kv.Value);
 
         var sql = $"INSERT INTO {tabela} ({string.Join(", ", names)}) VALUES ({string.Join(", ", names.Select(n => "@" + n))})";
         await conexao.ExecuteAsync(sql, param, tx);
@@ -622,7 +942,7 @@ public sealed class ContaClickService : IContaClickService
             if (!colunas.Existe(tabela, kv.Key) || kv.Key.Equals("ID", StringComparison.OrdinalIgnoreCase))
                 continue;
             sets.Add($"{kv.Key} = @{kv.Key}");
-            param.Add(kv.Key, kv.Value ?? (object)DBNull.Value);
+            param.Add(kv.Key, kv.Value is DBNull ? null : kv.Value);
         }
 
         if (sets.Count == 0)
@@ -633,6 +953,24 @@ public sealed class ContaClickService : IContaClickService
             $"UPDATE {tabela} SET {string.Join(", ", sets)} WHERE ID = @id",
             param,
             tx);
+    }
+
+    // O Click gera o próximo ID pelo AUTO_INC; só sobe o contador para não devolver um ID já reservado por outro usuário
+    private async Task AtualizarAutoIncParcelasAsync(SqlConnection conexao)
+    {
+        try
+        {
+            await conexao.ExecuteAsync(
+                """
+                UPDATE AUTO_INC
+                   SET ID_CONTAS_PARCELAS = (SELECT MAX(ID) FROM CONTAS_PARCELAS)
+                 WHERE ISNULL(ID_CONTAS_PARCELAS, 0) < (SELECT ISNULL(MAX(ID), 0) FROM CONTAS_PARCELAS)
+                """);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Falha ao atualizar AUTO_INC.ID_CONTAS_PARCELAS");
+        }
     }
 
     private static async Task<int> NextIdAsync(SqlConnection conexao, SqlTransaction tx, string tabela)
