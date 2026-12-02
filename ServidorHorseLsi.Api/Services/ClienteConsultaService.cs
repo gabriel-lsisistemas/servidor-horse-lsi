@@ -26,8 +26,8 @@ public sealed class ClienteConsultaService : IClienteConsultaService
 
         await using var conexao = _connections.CreateGestor();
         await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
-        await using var conexaoLicenca = _connections.CreateGestorLsiClick();
-        await conexaoLicenca.OpenWithLabelAsync("GestorLsiClick", "GESTOR_LSICLICK", cancellationToken);
+        // vw_api_cliente_tem_licenca (LSIClick) fica no clicklite
+        var conexaoLicenca = conexao;
 
         var cliente = await conexao.QueryFirstOrDefaultDynamicAsync(
             "select id, NOME, FANTASIA from cliente where CPF_CNPJ=@cnpj",

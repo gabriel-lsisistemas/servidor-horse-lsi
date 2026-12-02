@@ -288,6 +288,14 @@ public sealed class ContratoService : IContratoService
         if (existe == 0)
             return JsonRowHelper.StatusObject("2", $"Contrato ID {idClick} nao encontrado no Click.");
 
+        var tamanhoTexto = (await conexao.QueryAsync<(string COLUMN_NAME, int? CHARACTER_MAXIMUM_LENGTH)>(
+                """
+                SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH
+                FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_NAME = 'CONTRATOS' AND CHARACTER_MAXIMUM_LENGTH > 0
+                """))
+            .ToDictionary(c => c.COLUMN_NAME, c => c.CHARACTER_MAXIMUM_LENGTH!.Value, StringComparer.OrdinalIgnoreCase);
+
         var sets = new List<string>();
         var param = new DynamicParameters();
         param.Add("idClick", idClick);
@@ -308,6 +316,16 @@ public sealed class ContratoService : IContratoService
             var value = ReadString(root, names);
             if (value is null)
                 return;
+            if (tamanhoTexto.TryGetValue(column, out var maxLen) && value.Length > maxLen)
+            {
+                _logger.LogWarning(
+                    "Contrato atualiza: truncando {Coluna} de {Len} para {Max} chars (Click ID={Id}).",
+                    column,
+                    value.Length,
+                    maxLen,
+                    idClick);
+                value = value[..maxLen];
+            }
             var p = "p_" + column;
             sets.Add($"{column} = @{p}");
             param.Add(p, value);

@@ -1,7 +1,7 @@
-﻿#Requires -RunAsAdministrator
-<#
+﻿<#
 .SYNOPSIS
-  Atualiza o Servidor Horse LSI na VM Windows a partir do Git.
+  Atualiza o Servidor Horse LSI na VM Windows a partir do Git
+  (RDP, SSH ou GitHub Actions). Nao usar #Requires Admin — quebra SSH/Actions.
 
 .DESCRIPTION
   1) Para o serviço
@@ -9,18 +9,6 @@
   3) dotnet publish
   4) Restaura conexao.conf / appsettings de C:\apps\horse-config
   5) Sobe o serviço de novo
-
-.PARAMETER RepoPath
-  Pasta do clone do repositório na VM.
-
-.PARAMETER PublishPath
-  Pasta onde o publish fica (apontada pelo serviço Windows).
-
-.PARAMETER ConfigPath
-  Pasta com conexao.conf e appsettings de produção (NÃO versionada).
-
-.PARAMETER ServiceName
-  Nome do serviço Windows.
 #>
 param(
     [string]$RepoPath = 'C:\apps\servidor-horse-lsi',
@@ -46,16 +34,22 @@ if (-not (Test-Path (Join-Path $RepoPath 'ServidorHorseLsi.Api'))) {
 New-Item -ItemType Directory -Force -Path $PublishPath | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigPath | Out-Null
 
+$nssm = 'C:\apps\nssm\nssm.exe'
+
 Write-Step "Parando servico $ServiceName (se existir)"
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($svc) {
     if ($svc.Status -ne 'Stopped') {
-        Stop-Service -Name $ServiceName -Force
+        if (Test-Path $nssm) {
+            & $nssm stop $ServiceName confirm
+        }
+        else {
+            Stop-Service -Name $ServiceName -Force
+        }
         Start-Sleep -Seconds 2
     }
 }
 else {
-    # Fallback: mata o exe se estiver rodando solto
     Get-Process -Name 'ServidorHorseLsi.Api' -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
@@ -91,7 +85,12 @@ foreach ($f in $configFiles) {
 Write-Step "Iniciando servico $ServiceName"
 $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($svc) {
-    Start-Service -Name $ServiceName
+    if (Test-Path $nssm) {
+        & $nssm start $ServiceName
+    }
+    else {
+        Start-Service -Name $ServiceName
+    }
     Start-Sleep -Seconds 2
     Get-Service -Name $ServiceName | Format-Table Name, Status -AutoSize
 }

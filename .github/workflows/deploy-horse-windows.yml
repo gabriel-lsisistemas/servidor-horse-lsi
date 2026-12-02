@@ -1,0 +1,35 @@
+# Deploy automático do Horse na VM Windows.
+# Usa self-hosted runner instalado NA VM (não precisa de OpenSSH/porta 22).
+#
+# Setup do runner (uma vez na VM):
+#   GitHub → Settings → Actions → Runners → New self-hosted runner → Windows x64
+#   Seguir os comandos que o GitHub mostrar (download + config + run)
+#   Rodar o runner como serviço: .\svc.cmd install  /  .\svc.cmd start
+#
+# Runner padrao: labels self-hosted / Windows / X64 (como o GitHub cria)
+name: Deploy Horse Windows VM
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ServidorHorseLsi.Api/**'
+      - 'deploy/windows/**'
+      - '.github/workflows/deploy-horse-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-horse-windows
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    steps:
+      - name: Atualizar Horse (git pull + publish + restart)
+        shell: powershell
+        run: |
+          $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
+                       [System.Environment]::GetEnvironmentVariable('Path','User')
+          & 'C:\apps\servidor-horse-lsi\deploy\windows\atualizar-horse.ps1'

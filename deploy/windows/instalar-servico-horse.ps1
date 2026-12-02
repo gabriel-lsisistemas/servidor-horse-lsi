@@ -26,15 +26,54 @@ $nssm = Join-Path $NssmDir 'nssm.exe'
 
 if (-not (Test-Path $nssm)) {
     Write-Host "==> Baixando NSSM..." -ForegroundColor Cyan
+    # VMs antigas falham no TLS padrao do PowerShell 5
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    } catch {}
+
     $zip = Join-Path $env:TEMP 'nssm.zip'
-    Invoke-WebRequest -Uri 'https://nssm.cc/release/nssm-2.24.zip' -OutFile $zip
+    $urls = @(
+        'https://nssm.cc/release/nssm-2.24.zip',
+        'https://github.com/kipters/nssm/releases/download/v2.24-101-g897c7ad/nssm-2.24-101-g897c7ad.zip'
+    )
+
+    $baixou = $false
+    foreach ($url in $urls) {
+        try {
+            Write-Host "  Tentando $url"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            $baixou = $true
+            break
+        }
+        catch {
+            Write-Host "  Falhou: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
+    if (-not $baixou) {
+        throw @"
+Nao foi possivel baixar o NSSM (SSL/rede).
+
+Faca no seu PC:
+  1) Baixe https://nssm.cc/release/nssm-2.24.zip
+  2) Extraia e copie nssm-2.24\win64\nssm.exe
+  3) Cole em C:\apps\nssm\nssm.exe na VM
+
+Depois rode de novo:
+  .\deploy\windows\instalar-servico-horse.ps1
+"@
+    }
+
     $extract = Join-Path $env:TEMP 'nssm-extract'
     if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
     Expand-Archive -Path $zip -DestinationPath $extract
     $found = Get-ChildItem -Path $extract -Recurse -Filter 'nssm.exe' |
         Where-Object { $_.FullName -match '\\win64\\nssm.exe$' } |
         Select-Object -First 1
-    if (-not $found) { throw 'nssm.exe win64 nao encontrado no zip' }
+    if (-not $found) {
+        $found = Get-ChildItem -Path $extract -Recurse -Filter 'nssm.exe' | Select-Object -First 1
+    }
+    if (-not $found) { throw 'nssm.exe nao encontrado no zip' }
     Copy-Item -Force $found.FullName $nssm
 }
 

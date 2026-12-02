@@ -147,8 +147,9 @@ public sealed class LicencaService : ILicencaService
         string tipoLicenca,
         CancellationToken cancellationToken = default)
     {
-        await using var conexao = _connections.CreateGestorLsiClick();
-        await conexao.OpenWithLabelAsync("GestorLsiClick", "GESTOR_LSICLICK", cancellationToken);
+        // vw_api_cliente_tem_licenca fica no clicklite
+        await using var conexao = _connections.CreateGestor();
+        await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
 
         var row = await conexao.QueryFirstOrDefaultDynamicAsync(
             "select * from vw_api_cliente_tem_licenca where cpf_cnpj=@cnpj and ID_LOCAL_INSTALACAO=@local and ID_SAC_SISTEMA=@sistema and ID_TIPO_LICENCA=@tipo and id_tipo_licenca<>8",
@@ -172,8 +173,9 @@ public sealed class LicencaService : ILicencaService
         string localInstalacao,
         CancellationToken cancellationToken = default)
     {
-        await using var conexao = _connections.CreateGestorLsiClick();
-        await conexao.OpenWithLabelAsync("GestorLsiClick", "GESTOR_LSICLICK", cancellationToken);
+        // vw_api_cliente_tem_licenca fica no clicklite
+        await using var conexao = _connections.CreateGestor();
+        await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
 
         var row = await conexao.QueryFirstOrDefaultDynamicAsync(
             "select * from vw_api_cliente_tem_licenca where cpf_cnpj=@cnpj and ID_LOCAL_INSTALACAO=@local and ID_SAC_SISTEMA=@sistema and id_tipo_licenca<>8",
