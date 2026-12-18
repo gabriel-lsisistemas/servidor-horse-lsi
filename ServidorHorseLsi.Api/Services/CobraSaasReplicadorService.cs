@@ -1,4 +1,4 @@
-using System.Data.SqlClient;
+﻿using System.Data.SqlClient;
 using System.Globalization;
 using Dapper;
 using Microsoft.Extensions.Options;
@@ -75,14 +75,16 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
                 {
                     anoAtual,
                     situacaoAberto = SituacaoAberto,
-                    inicial = inicial ? 1 : 0
+                    inicial = inicial ? 1 : 0,
+                    grupoClienteDesativado = GrupoClienteDesativado
                 }))).ToList();
 
         // Incremental: clientes marcados no Click (PENDENTE_COBRA = 'N') sobem mesmo sem contrato novo
         var clienteIdsPendentes = new List<int>();
         if (!inicial && temPendenteCliente)
         {
-            clienteIdsPendentes = (await conexao.QueryAsync<int>(Cmd(SqlClientesPendentesIds))).ToList();
+            clienteIdsPendentes = (await conexao.QueryAsync<int>(
+                Cmd(SqlClientesPendentesIds, new { grupoClienteDesativado = GrupoClienteDesativado }))).ToList();
         }
 
         // Incremental: parcelas marcadas 'N' (baixa/alteração) — inclui o contrato delas
@@ -90,12 +92,20 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         if (!inicial && temPendenteDetalhe)
         {
             detalheIdsPendentes = (await conexao.QueryAsync<int>(
-                Cmd(SqlDetalhesPendentesIds, new { situacaoPago = SituacaoPago }))).ToList();
+                Cmd(SqlDetalhesPendentesIds, new
+                {
+                    situacaoPago = SituacaoPago,
+                    grupoClienteDesativado = GrupoClienteDesativado
+                }))).ToList();
 
             if (detalheIdsPendentes.Count > 0)
             {
                 var contratosDasParcelas = (await conexao.QueryAsync<int>(
-                    Cmd(SqlContratosDosDetalhes, new { ids = detalheIdsPendentes }))).ToList();
+                    Cmd(SqlContratosDosDetalhes, new
+                    {
+                        ids = detalheIdsPendentes,
+                        grupoClienteDesativado = GrupoClienteDesativado
+                    }))).ToList();
                 foreach (var id in contratosDasParcelas)
                 {
                     if (id > 0 && !contratoIds.Contains(id))
@@ -155,9 +165,13 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             .Distinct()
             .ToList();
 
+        // [MEXIDO-SAAS] RETEM_ISS (S/N) → pessoa.retem_iss no Cobra
+        var temRetemIss = await ColunaExisteAsync(conexao, "CLIENTE", "RETEM_ISS");
+        var sqlClientes = temRetemIss ? SqlClientesComRetemIss : SqlClientes;
+
         var clientes = clienteIds.Count == 0
             ? []
-            : (await conexao.QueryAsync(Cmd(SqlClientes, new { ids = clienteIds }))).ToList();
+            : (await conexao.QueryAsync(Cmd(sqlClientes, new { ids = clienteIds }))).ToList();
 
         var temIdOriginalPlano = await ColunaExisteAsync(conexao, "TIPO_CONTRATO", "ID_ORIGINAL");
 
@@ -176,7 +190,8 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
                     anoAtual,
                     situacaoAberto = SituacaoAberto,
                     situacaoPago = SituacaoPago,
-                    inicial = inicial ? 1 : 0
+                    inicial = inicial ? 1 : 0,
+                    grupoClienteDesativado = GrupoClienteDesativado
                 }))).ToList();
 
         // Incremental: junta detalhes marcados PENDENTE_COBRA = N que ainda nao entraram via contrato
@@ -186,7 +201,11 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             var faltandoDetalhe = detalheIdsPendentes.Where(id => !idsJa.Contains(id)).ToList();
             if (faltandoDetalhe.Count > 0)
             {
-                var extras = (await conexao.QueryAsync(Cmd(SqlParcelasPorIds, new { ids = faltandoDetalhe }))).ToList();
+                var extras = (await conexao.QueryAsync(Cmd(SqlParcelasPorIds, new
+                {
+                    ids = faltandoDetalhe,
+                    grupoClienteDesativado = GrupoClienteDesativado
+                }))).ToList();
                 parcelas.AddRange(extras);
             }
         }
@@ -296,7 +315,8 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             {
                 dataInicio,
                 dataFimExclusiva,
-                situacaoPago = SituacaoPago
+                situacaoPago = SituacaoPago,
+                grupoClienteDesativado = GrupoClienteDesativado
             }))).ToList();
 
         if (parcelas.Count == 0)
@@ -769,29 +789,39 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         return Convert.ToInt32(value, CultureInfo.InvariantCulture);
     }
 
+    /// <summary>Click: grupo 8 = cliente desativado — nao replica cliente/contrato/parcela.</summary>
+    private const int GrupoClienteDesativado = 8;
+
     /// <summary>Click marca PENDENTE_COBRA = 'N' ao criar/alterar; replicador grava 'S' apos sucesso.</summary>
     private const string SqlClientesPendentesIds = """
         SELECT c.ID
         FROM CLIENTE c WITH (NOLOCK)
         WHERE c.PENDENTE_COBRA = 'N'
+          AND ISNULL(c.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
         """;
 
     private const string SqlDetalhesPendentesIds = """
         SELECT d.ID
         FROM CONTAS_DETALHE d WITH (NOLOCK)
         INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        LEFT JOIN CONTRATOS ct WITH (NOLOCK) ON ct.ID = p.ID_CONTRATO
+        LEFT JOIN CLIENTE cli WITH (NOLOCK) ON cli.ID = ISNULL(ct.ID_CLIENTE, p.ID_PESSOA)
         WHERE d.PENDENTE_COBRA = 'N'
           AND ISNULL(p.CANCELADO, 'N') <> 'S'
           AND ISNULL(d.CANCELADO, 'N') <> 'S'
           AND p.TIPO = 'R'
+          AND ISNULL(cli.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
         """;
 
     private const string SqlContratosDosDetalhes = """
         SELECT DISTINCT p.ID_CONTRATO
         FROM CONTAS_DETALHE d WITH (NOLOCK)
         INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        LEFT JOIN CONTRATOS ct WITH (NOLOCK) ON ct.ID = p.ID_CONTRATO
+        LEFT JOIN CLIENTE cli WITH (NOLOCK) ON cli.ID = ISNULL(ct.ID_CLIENTE, p.ID_PESSOA)
         WHERE d.ID IN @ids
           AND p.ID_CONTRATO IS NOT NULL
+          AND ISNULL(cli.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
         """;
 
     private const string SqlParcelasPorIds = """
@@ -819,7 +849,10 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             d.CANCELADO
         FROM CONTAS_DETALHE d WITH (NOLOCK)
         INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        LEFT JOIN CONTRATOS ct WITH (NOLOCK) ON ct.ID = p.ID_CONTRATO
+        LEFT JOIN CLIENTE cli WITH (NOLOCK) ON cli.ID = ISNULL(ct.ID_CLIENTE, p.ID_PESSOA)
         WHERE d.ID IN @ids
+          AND ISNULL(cli.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
         """;
 
     private const string SqlContratosElegiveis = """
@@ -827,12 +860,14 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         FROM CONTAS_PARCELAS p WITH (NOLOCK)
         INNER JOIN CONTAS_DETALHE d WITH (NOLOCK) ON d.ID_CONTAS_PARCELAS = p.ID
         INNER JOIN CONTRATOS c WITH (NOLOCK) ON c.ID = p.ID_CONTRATO
+        LEFT JOIN CLIENTE cli WITH (NOLOCK) ON cli.ID = c.ID_CLIENTE
         WHERE p.ID_CONTRATO IS NOT NULL
           AND ISNULL(p.CANCELADO, 'N') <> 'S'
           AND ISNULL(d.CANCELADO, 'N') <> 'S'
           AND d.ID_SITUACAO_PARCELA = @situacaoAberto
           AND YEAR(ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO)) >= @anoAtual
           AND (@inicial = 1 OR c.ID_ORIGINAL IS NULL)
+          AND ISNULL(cli.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
         """;
 
     private const string SqlTiposContrato = """
@@ -867,7 +902,18 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             ID, ID_ORIGINAL_STRING, NOME, FANTASIA, TIPO_PESSOA, CPF_CNPJ, CEP, LOGRADOURO, NUMERO, COMPLEMENTO,
             BAIRRO, CIDADE, UF, PONTO_REFERENCIA_ENDERECO, FONE1, FONE2, CONTATO,
             EMAIL, EMAIL_FINANCEIRO, CONTATO_FINANCEIRO, CPF_REPLEGAL, RESP_LEGAL,
-            DATA_NASCIMENTO, OBSERVACAO
+            DATA_NASCIMENTO, OBSERVACAO, ID_GRUPO_CLIENTE, ID_INDICADOR_IEDEST, TIPO_CLIENTE_ZONA
+        FROM CLIENTE
+        WHERE ID IN @ids
+        """;
+
+    // [MEXIDO-SAAS] Inclui RETEM_ISS (S/N) quando a coluna existir no Click
+    private const string SqlClientesComRetemIss = """
+        SELECT
+            ID, ID_ORIGINAL_STRING, NOME, FANTASIA, TIPO_PESSOA, CPF_CNPJ, CEP, LOGRADOURO, NUMERO, COMPLEMENTO,
+            BAIRRO, CIDADE, UF, PONTO_REFERENCIA_ENDERECO, FONE1, FONE2, CONTATO,
+            EMAIL, EMAIL_FINANCEIRO, CONTATO_FINANCEIRO, CPF_REPLEGAL, RESP_LEGAL,
+            DATA_NASCIMENTO, OBSERVACAO, ID_GRUPO_CLIENTE, ID_INDICADOR_IEDEST, TIPO_CLIENTE_ZONA, RETEM_ISS
         FROM CLIENTE
         WHERE ID IN @ids
         """;
@@ -897,11 +943,14 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             d.CANCELADO
         FROM CONTAS_DETALHE d WITH (NOLOCK)
         INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        LEFT JOIN CONTRATOS ct WITH (NOLOCK) ON ct.ID = p.ID_CONTRATO
+        LEFT JOIN CLIENTE cli WITH (NOLOCK) ON cli.ID = ISNULL(ct.ID_CLIENTE, p.ID_PESSOA)
         WHERE p.ID_CONTRATO IN @ids
           AND ISNULL(p.CANCELADO, 'N') <> 'S'
           AND ISNULL(d.CANCELADO, 'N') <> 'S'
           AND YEAR(ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO)) >= @anoAtual
           AND d.ID_SITUACAO_PARCELA IN (@situacaoAberto, @situacaoPago)
+          AND ISNULL(cli.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
           -- Incremental: novas (sem ID_ORIGINAL) OU pagas (para o Cobra baixar status 2)
           AND (
                 @inicial = 1
@@ -936,12 +985,15 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
             d.CANCELADO
         FROM CONTAS_DETALHE d WITH (NOLOCK)
         INNER JOIN CONTAS_PARCELAS p WITH (NOLOCK) ON p.ID = d.ID_CONTAS_PARCELAS
+        LEFT JOIN CONTRATOS ct WITH (NOLOCK) ON ct.ID = p.ID_CONTRATO
+        LEFT JOIN CLIENTE cli WITH (NOLOCK) ON cli.ID = ISNULL(ct.ID_CLIENTE, p.ID_PESSOA)
         WHERE p.ID_CONTRATO IS NOT NULL
           AND ISNULL(p.CANCELADO, 'N') <> 'S'
           AND ISNULL(d.CANCELADO, 'N') <> 'S'
           AND d.ID_SITUACAO_PARCELA = @situacaoPago
           AND ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO) >= @dataInicio
           AND ISNULL(d.DATA_VENCIMENTO, p.PRIMEIRO_VENCIMENTO) < @dataFimExclusiva
+          AND ISNULL(cli.ID_GRUPO_CLIENTE, 0) <> @grupoClienteDesativado
         ORDER BY p.ID_CONTRATO, d.NUMERO_PARCELA, d.ID
         """;
 }

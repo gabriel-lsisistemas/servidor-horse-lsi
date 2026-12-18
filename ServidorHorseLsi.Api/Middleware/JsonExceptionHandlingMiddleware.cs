@@ -33,8 +33,33 @@ public sealed class JsonExceptionHandlingMiddleware
             context.Response.StatusCode = (int)HttpStatusCode.OK;
             context.Response.ContentType = "application/json; charset=utf-8";
 
-            var payload = JsonRowHelper.StatusObject("2", ex.GetBaseException().Message);
+            var payload = JsonRowHelper.StatusObject("2", MensagemVisivel(ex));
             await context.Response.WriteAsync(JsonRowHelper.SerializeIso88591(payload));
         }
+    }
+
+    /// <summary>
+    /// Mantém a mensagem externa (ex.: "Falha SQL em [Gestor] DataSource=...") e
+    /// acrescenta a causa interna só quando ela não está repetida.
+    /// </summary>
+    private static string MensagemVisivel(Exception ex)
+    {
+        var partes = new List<string>();
+
+        for (Exception? atual = ex; atual != null; atual = atual.InnerException)
+        {
+            var texto = atual.Message?.Trim();
+            if (string.IsNullOrEmpty(texto))
+                continue;
+
+            if (partes.Exists(p =>
+                    p.Contains(texto, StringComparison.Ordinal)
+                    || texto.Contains(p, StringComparison.Ordinal)))
+                continue;
+
+            partes.Add(texto);
+        }
+
+        return partes.Count == 0 ? "Erro interno." : string.Join(" | ", partes);
     }
 }

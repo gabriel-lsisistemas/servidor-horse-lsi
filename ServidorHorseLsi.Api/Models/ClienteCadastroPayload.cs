@@ -32,6 +32,11 @@ public sealed class ClienteCadastroPayload
     public DateTime? DataNascimento { get; private set; }
     public string? Observacao { get; private set; }
     public int? IdSituacaoCliente { get; private set; }
+    public string? Celular { get; private set; }
+    public string? InscricaoEstadual { get; private set; }
+    public int? IdGrupoCliente { get; private set; }
+    public int? IdIndicadorIedest { get; private set; }
+    public string? TipoClienteZona { get; private set; }
 
     public static ClienteCadastroPayload FromJsonDocument(JsonDocument? doc)
     {
@@ -66,6 +71,11 @@ public sealed class ClienteCadastroPayload
         payload.DataNascimento = FirstDate(root, "data_nascimento", "data nascimento");
         payload.Observacao = FirstString(root, "observacao", "obs");
         payload.IdSituacaoCliente = FirstInt(root, "status_cliente", "statis_cliente", "id_situacao_cliente");
+        payload.Celular = FirstString(root, "celular") ?? payload.Fone1;
+        payload.InscricaoEstadual = FirstString(root, "inscricao_estadual", "ie");
+        payload.IdGrupoCliente = FirstInt(root, "id_grupo_cliente", "grupo_cliente_id");
+        payload.IdIndicadorIedest = FirstInt(root, "id_indicador_iedest", "indicador_iedest_id");
+        payload.TipoClienteZona = NormalizeZona(FirstString(root, "tipo_cliente_zona", "zona"));
 
         return payload;
     }
@@ -156,6 +166,16 @@ public sealed class ClienteCadastroPayload
         return v.Length >= 1 ? v[..1].ToUpperInvariant() : null;
     }
 
+    /// <summary>CLIENTE.TIPO_CLIENTE_ZONA: R = rural, U = urbana.</summary>
+    private static string? NormalizeZona(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        var v = value.Trim().ToUpperInvariant();
+        return v.StartsWith('R') ? "R" : v.StartsWith('U') ? "U" : null;
+    }
+
     private static string? NullIfEmpty(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
@@ -188,6 +208,11 @@ public sealed class ClienteCadastroPayload
             RESP_LEGAL = RespLegal,
             DATA_NASCIMENTO = DataNascimento,
             OBSERVACAO = Observacao,
+            CELULAR = Celular,
+            INSCRICAO_ESTADUAL = InscricaoEstadual,
+            ID_GRUPO_CLIENTE = IdGrupoCliente,
+            ID_INDICADOR_IEDEST = IdIndicadorIedest,
+            TIPO_CLIENTE_ZONA = TipoClienteZona,
             DATA_CADASTRO = now.Date,
             DATA_ALTERACAO = now,
             DATA_ULTIMA_ALTERACAO = now.Date
@@ -221,6 +246,11 @@ public sealed class ClienteCadastroPayload
         DATA_NASCIMENTO = DataNascimento,
         OBSERVACAO = Observacao,
         ID_SITUACAO_CLIENTE = IdSituacaoCliente,
+        CELULAR = Celular,
+        INSCRICAO_ESTADUAL = InscricaoEstadual,
+        ID_GRUPO_CLIENTE = IdGrupoCliente,
+        ID_INDICADOR_IEDEST = IdIndicadorIedest,
+        TIPO_CLIENTE_ZONA = TipoClienteZona,
         DATA_ALTERACAO = now,
         DATA_ULTIMA_ALTERACAO = now.Date
     };

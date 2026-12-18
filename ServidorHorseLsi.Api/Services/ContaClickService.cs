@@ -13,7 +13,9 @@ public interface IContaClickService
         CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Consulta no Click se parcelas estão baixadas (ID_SITUACAO_PARCELA=2),
+    /// Consulta no Click se parcelas estão baixadas:
+    /// ID_SITUACAO_PARCELA=2 e/ou data de baixa (CONTAS_DETALHE.DATA_PAGAMENTO
+    /// ou CONTAS_PAGAMENTO.DATA_PAGAMENTO / DATA_BAIXA),
     /// por CONTAS_DETALHE.ID (id_click) e/ou ID_ORIGINAL (id da conta no Cobra).
     /// </summary>
     Task<Dictionary<string, object?>> ConsultarSituacaoParcelasAsync(
@@ -61,20 +63,62 @@ public sealed class ContaClickService : IContaClickService
         await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
 
         var colunas = new ColumnCache(conexao);
-        await colunas.LoadAsync("CONTAS_DETALHE");
+        await colunas.LoadAsync("CONTAS_DETALHE", "CONTAS_PAGAMENTO");
         var temIdOriginal = colunas.Existe("CONTAS_DETALHE", "ID_ORIGINAL");
-        var temDataPagamento = colunas.Existe("CONTAS_DETALHE", "DATA_PAGAMENTO");
+        var temDataPagDetalhe = colunas.Existe("CONTAS_DETALHE", "DATA_PAGAMENTO");
+        var temPagamento = colunas.Existe("CONTAS_PAGAMENTO", "ID");
+        var temDataPagPagamento = colunas.Existe("CONTAS_PAGAMENTO", "DATA_PAGAMENTO");
+        var temDataBaixaPagamento = colunas.Existe("CONTAS_PAGAMENTO", "DATA_BAIXA");
+
+        // [MEXIDO-SAAS] Baixa no Click: data em DETALHE e/ou CONTAS_PAGAMENTO (DATA_PAGAMENTO / DATA_BAIXA)
+        var exprDataBaixa = MontarExpressaoDataBaixa(
+            temDataPagDetalhe, temPagamento, temDataPagPagamento, temDataBaixaPagamento);
+        var joinPagamento = "";
+        if (temPagamento && (temDataPagPagamento || temDataBaixaPagamento))
+        {
+            var colsPg = new List<string>
+            {
+                temDataPagPagamento
+                    ? "pg.DATA_PAGAMENTO AS PG_DATA_PAGAMENTO"
+                    : "CAST(NULL AS DATETIME) AS PG_DATA_PAGAMENTO"
+            };
+            if (temDataBaixaPagamento)
+                colsPg.Add("pg.DATA_BAIXA AS PG_DATA_BAIXA");
+
+            // ORDER BY só com colunas (SQL Server rejeita constante no ORDER BY)
+            var orderPg = new List<string>();
+            if (temDataBaixaPagamento)
+                orderPg.Add("pg.DATA_BAIXA DESC");
+            if (temDataPagPagamento)
+                orderPg.Add("pg.DATA_PAGAMENTO DESC");
+            orderPg.Add("pg.ID DESC");
+
+            joinPagamento = $"""
+               OUTER APPLY (
+                   SELECT TOP 1 {string.Join(", ", colsPg)}
+                     FROM CONTAS_PAGAMENTO pg WITH (NOLOCK)
+                    WHERE pg.ID_CONTAS_DETALHES = d.ID
+                    ORDER BY {string.Join(", ", orderPg)}
+               ) pg
+              """;
+        }
 
         var porClick = new Dictionary<int, Dictionary<string, object?>>();
         var porOriginal = new Dictionary<int, Dictionary<string, object?>>();
 
+        // Só usa CASE de data na ordenação se a expressão não for NULL constante
+        var orderPorDataBaixa = exprDataBaixa.Contains("CAST(NULL", StringComparison.OrdinalIgnoreCase)
+            ? ""
+            : $"CASE WHEN {exprDataBaixa} IS NOT NULL THEN 0 ELSE 1 END,";
+
         if (idsClick.Count > 0)
         {
             var colOriginal = temIdOriginal ? "d.ID_ORIGINAL" : "CAST(NULL AS INT) AS ID_ORIGINAL";
-            var colPagamento = temDataPagamento ? "d.DATA_PAGAMENTO" : "CAST(NULL AS DATETIME) AS DATA_PAGAMENTO";
             var sqlClick = $"""
-                SELECT d.ID, d.ID_SITUACAO_PARCELA, d.CANCELADO, {colOriginal}, {colPagamento}
+                SELECT d.ID, d.ID_SITUACAO_PARCELA, d.CANCELADO, {colOriginal},
+                       {exprDataBaixa} AS DATA_PAGAMENTO
                   FROM CONTAS_DETALHE d WITH (NOLOCK)
+                  {joinPagamento}
                  WHERE d.ID IN @ids
                 """;
 
@@ -91,20 +135,29 @@ public sealed class ContaClickService : IContaClickService
 
         if (temIdOriginal && idsOriginais.Count > 0)
         {
-            var colPagamento = temDataPagamento ? "d.DATA_PAGAMENTO" : "CAST(NULL AS DATETIME) AS DATA_PAGAMENTO";
+            // Preferir ativo + com data de baixa / situacao paga
             var sqlOrig = $"""
-                SELECT d.ID, d.ID_ORIGINAL, d.ID_SITUACAO_PARCELA, d.CANCELADO, {colPagamento}
+                SELECT d.ID, d.ID_ORIGINAL, d.ID_SITUACAO_PARCELA, d.CANCELADO,
+                       {exprDataBaixa} AS DATA_PAGAMENTO
                   FROM CONTAS_DETALHE d WITH (NOLOCK)
+                  {joinPagamento}
                  WHERE d.ID_ORIGINAL IN @ids
+                 ORDER BY
+                    CASE WHEN ISNULL(d.CANCELADO, 'N') = 'S' THEN 1 ELSE 0 END,
+                    {orderPorDataBaixa}
+                    CASE WHEN d.ID_SITUACAO_PARCELA = @pago THEN 0 ELSE 1 END,
+                    d.ID DESC
                 """;
 
-            var rows = await conexao.QueryAsync(sqlOrig, new { ids = idsOriginais });
+            var rows = await conexao.QueryAsync(sqlOrig, new { ids = idsOriginais, pago = SituacaoPago });
 
             foreach (var row in rows)
             {
                 var item = MontarSituacaoParcela(row);
                 var idOrig = Convert.ToInt32(item["id_original"] ?? 0);
-                if (idOrig > 0)
+                if (idOrig <= 0)
+                    continue;
+                if (!porOriginal.ContainsKey(idOrig))
                     porOriginal[idOrig] = item;
             }
         }
@@ -188,19 +241,47 @@ public sealed class ContaClickService : IContaClickService
                 ? Convert.ToDateTime(dtVal, CultureInfo.InvariantCulture).ToString("yyyy-MM-dd")
                 : null);
 
-        var baixada = situacao == SituacaoPago
-            || !string.IsNullOrEmpty(dataPag);
+        var estaCancelado = cancelado is "S" or "1";
+        // [MEXIDO-SAAS] Baixa = situacao 2 OU data de baixa preenchida (DETALHE / CONTAS_PAGAMENTO)
+        var baixada = !estaCancelado
+            && (situacao == SituacaoPago || !string.IsNullOrEmpty(dataPag));
 
         return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["id_click"] = idClick > 0 ? idClick : null,
             ["id_original"] = idOriginal > 0 ? idOriginal : null,
-            ["encontrada"] = true,
+            // Cancelado = sem vínculo útil (ex.: DETALHE avulso empurrado e depois cancelado)
+            ["encontrada"] = !estaCancelado,
             ["baixada"] = baixada,
             ["situacao"] = situacao,
             ["data_pagamento"] = dataPag,
+            ["data_baixa"] = dataPag,
             ["cancelado"] = cancelado,
         };
+    }
+
+    /// <summary>
+    /// COALESCE da data de baixa: DETALHE.DATA_PAGAMENTO, CONTAS_PAGAMENTO.DATA_PAGAMENTO, DATA_BAIXA.
+    /// </summary>
+    private static string MontarExpressaoDataBaixa(
+        bool temDataPagDetalhe,
+        bool temPagamento,
+        bool temDataPagPagamento,
+        bool temDataBaixaPagamento)
+    {
+        var partes = new List<string>();
+        if (temDataPagDetalhe)
+            partes.Add("d.DATA_PAGAMENTO");
+        if (temPagamento && temDataPagPagamento)
+            partes.Add("pg.PG_DATA_PAGAMENTO");
+        if (temPagamento && temDataBaixaPagamento)
+            partes.Add("pg.PG_DATA_BAIXA");
+
+        if (partes.Count == 0)
+            return "CAST(NULL AS DATETIME)";
+        if (partes.Count == 1)
+            return partes[0];
+        return "COALESCE(" + string.Join(", ", partes) + ")";
     }
 
     private static List<int> ReadIntList(JsonElement root, params string[] names)
@@ -489,15 +570,21 @@ public sealed class ContaClickService : IContaClickService
         var cancelar = canceladoPayload is "S" or "1"
             || statusCobra is 3 or 4;
         var preservar = ReadBool(parcela, "preservar");
-        // Click atualiza baixa sozinho — sempre grava CONTAS_DETALHE como aberto (1)
-        var situacao = SituacaoAberto;
+        // [MEXIDO-SAAS] Cobra manda status 2 = baixa no Click (CONTAS_DETALHE + CONTAS_PAGAMENTO)
+        var situacao = statusCobra == SituacaoPago && !cancelar ? SituacaoPago : SituacaoAberto;
 
         if (cancelar)
             return ResultadoParcela(contaId, 0, "ignorado");
 
         var vencimento = ReadDate(parcela, "dt_vencimento", "DATA_VENCIMENTO") ?? DateTime.Today;
         var emissao = ReadDate(parcela, "dt_emissao", "DATA_LANCAMENTO") ?? vencimento;
+        var pagamento = ReadDate(parcela, "dt_pagamento", "DATA_PAGAMENTO");
+        if (situacao == SituacaoPago && pagamento is null)
+            pagamento = vencimento;
         var valor = ReadDecimal(parcela, "valor", "VALOR") ?? 0m;
+        var valorPago = ReadDecimal(parcela, "valor_pago", "VALOR_PAGO") ?? 0m;
+        if (situacao == SituacaoPago && valorPago <= 0m)
+            valorPago = valor;
         var valorJuros = ReadDecimal(parcela, "valor_juros", "VALOR_JUROS") ?? 0m;
         var valorMulta = ReadDecimal(parcela, "valor_multa", "VALOR_MULTA") ?? 0m;
         var historico = ReadString(parcela, "obs", "HISTORICO_DETALHE", "HISTORICO") ?? "";
@@ -515,29 +602,64 @@ public sealed class ContaClickService : IContaClickService
             var idExistente = GetDynamicInt(existente, "ID");
             var situacaoExistente = GetDynamicInt(existente, "ID_SITUACAO_PARCELA");
 
-            if (preservar || situacaoExistente == SituacaoPago)
+            // Já paga no Click: não reabre; só amarra ID_ORIGINAL se vier do Cobra
+            if (situacaoExistente == SituacaoPago && situacao != SituacaoPago)
             {
-                var camposDetalhe = new Dictionary<string, object?>();
-                if (situacaoExistente != SituacaoPago)
-                    camposDetalhe["NUMERO_PARCELA"] = numero;
-                if (situacaoExistente != SituacaoPago && !string.IsNullOrWhiteSpace(link))
+                if (contaId > 0 && colunas.Existe("CONTAS_DETALHE", "ID_ORIGINAL"))
+                {
+                    await UpdateAsync(conexao, tx, colunas, "CONTAS_DETALHE", idExistente,
+                        new Dictionary<string, object?> { ["ID_ORIGINAL"] = contaId });
+                }
+                return ResultadoParcela(contaId, idExistente, "pago");
+            }
+
+            if (preservar && situacaoExistente != SituacaoPago && situacao != SituacaoPago)
+            {
+                // [MEXIDO-SAAS] Aberta preservada (Asaas futuro): atualiza valor/venc/histórico
+                var camposDetalhe = new Dictionary<string, object?>
+                {
+                    ["NUMERO_PARCELA"] = numero,
+                    ["VALOR"] = valor,
+                    ["DATA_VENCIMENTO"] = vencimento.Date
+                };
+                if (!string.IsNullOrWhiteSpace(historico))
+                    camposDetalhe["HISTORICO_DETALHE"] = Trunc(historico, 500);
+                if (valorJuros != 0m)
+                    camposDetalhe["VALOR_JUROS"] = valorJuros;
+                if (valorMulta != 0m)
+                    camposDetalhe["VALOR_MULTA"] = valorMulta;
+                if (!string.IsNullOrWhiteSpace(link))
                 {
                     camposDetalhe["LINK_BOLETO"] = link;
                     if (!string.IsNullOrWhiteSpace(idCobranca))
                         camposDetalhe["NUM_COB_BOLETO"] = Trunc(idCobranca, 80);
                 }
                 AdicionarIntegradoN(camposDetalhe, colunas, "CONTAS_DETALHE");
-                if (camposDetalhe.Count > 0)
-                    await UpdateAsync(conexao, tx, colunas, "CONTAS_DETALHE", idExistente, camposDetalhe);
+                await UpdateAsync(conexao, tx, colunas, "CONTAS_DETALHE", idExistente, camposDetalhe);
                 var idParc = GetDynamicInt(existente, "ID_CONTAS_PARCELAS");
                 if (idParc > 0)
                     await AplicarIntegradoNAsync(conexao, tx, colunas, "CONTAS_PARCELAS", idParc);
 
-                return ResultadoParcela(
-                    contaId,
-                    idExistente,
-                    preservar ? "preservado" : "pago");
+                return ResultadoParcela(contaId, idExistente, "preservado");
             }
+
+            // Baixa (ou atualização) do detalhe existente
+            await UpdateDetalheAsync(
+                conexao, tx, colunas, idExistente, numero, situacao, vencimento,
+                pagamento, valor, valorPago, valorJuros, valorMulta, historico, link,
+                idCobranca, contaId, false);
+
+            if (situacao == SituacaoPago && pagamento is not null)
+            {
+                await GarantirPagamentoAsync(
+                    conexao, tx, colunas, idExistente, pagamento.Value, valorPago, valorJuros, valorMulta, contaId);
+            }
+
+            var idParcExist = GetDynamicInt(existente, "ID_CONTAS_PARCELAS");
+            if (idParcExist > 0)
+                await AplicarIntegradoNAsync(conexao, tx, colunas, "CONTAS_PARCELAS", idParcExist);
+
+            return ResultadoParcela(contaId, idExistente, situacao == SituacaoPago ? "baixado" : "atualizado");
         }
 
         // Todas as parcelas do contrato ficam como detalhes de um único cabeçalho (CONTAS_PARCELAS)
@@ -553,10 +675,16 @@ public sealed class ContaClickService : IContaClickService
         var idDetalhe = await NextIdAsync(conexao, tx, "CONTAS_DETALHE");
         await InsertDetalheAsync(
             conexao, tx, colunas, idDetalhe, idParcelas, numero, situacao, vencimento,
-            pagamento: null, valor, valorPago: 0m, valorJuros, valorMulta, historico, link,
+            pagamento, valor, valorPago, valorJuros, valorMulta, historico, link,
             idCobranca, contaId, false);
 
-        return ResultadoParcela(contaId, idDetalhe, "criado");
+        if (situacao == SituacaoPago && pagamento is not null)
+        {
+            await GarantirPagamentoAsync(
+                conexao, tx, colunas, idDetalhe, pagamento.Value, valorPago, valorJuros, valorMulta, contaId);
+        }
+
+        return ResultadoParcela(contaId, idDetalhe, situacao == SituacaoPago ? "criado_pago" : "criado");
     }
 
     private sealed class CabecalhoParcelas

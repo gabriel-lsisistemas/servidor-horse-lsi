@@ -471,8 +471,8 @@ public sealed class VendaClickService : IVendaClickService
             Cmd(
                 """
                 DECLARE @NovoID INT = (SELECT COALESCE(MAX(ID),0) + 1 FROM CLIENTE WITH (NOLOCK));
-                INSERT INTO CLIENTE (ID, ID_SITUACAO_CLIENTE, DATA_CADASTRO, CPF_CNPJ, NOME, TIPO_PESSOA)
-                VALUES (@NovoID, 1, CONVERT(date, GETDATE()), @cnpj, @nome, @tipo);
+                INSERT INTO CLIENTE (ID, ID_SITUACAO_CLIENTE, ID_GRUPO_CLIENTE, DATA_CADASTRO, CPF_CNPJ, NOME, TIPO_PESSOA)
+                VALUES (@NovoID, 1, 1, CONVERT(date, GETDATE()), @cnpj, @nome, @tipo);
                 SELECT @NovoID;
                 """,
                 new { cnpj, nome = Trunc(nomeOk, 150), tipo }));
