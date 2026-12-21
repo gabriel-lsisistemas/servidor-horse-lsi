@@ -40,8 +40,9 @@ public sealed class LicencaService : ILicencaService
             if (!int.TryParse(consulta.GetValueOrDefault("id")?.ToString(), out var idLicenca))
                 return JsonRowHelper.StatusObject("3", "Licença não está pronta para renovação!");
 
-            await using var conexao = _connections.CreateGestorLsiClick();
-            await conexao.OpenWithLabelAsync("GestorLsiClick", "GESTOR_LSICLICK", cancellationToken);
+            // sac_licenca existe só no banco Gestor (clicklite)
+            await using var conexao = _connections.CreateGestor();
+            await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
 
             await conexao.ExecuteAsync(
                 "update sac_licenca set data_validade=@dataValidade, id_sac_status_licenca=6 where id=@id",
@@ -74,8 +75,9 @@ public sealed class LicencaService : ILicencaService
 
         if (!sistema.Equals("CLICK FREE", StringComparison.OrdinalIgnoreCase))
         {
-            await using var conexao = _connections.CreateGestorLsiClick();
-            await conexao.OpenWithLabelAsync("GestorLsiClick", "GESTOR_LSICLICK", cancellationToken);
+            // sac_licenca existe só no banco Gestor (clicklite)
+            await using var conexao = _connections.CreateGestor();
+            await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
 
             await conexao.ExecuteAsync(
                 "update sac_licenca set data_validade=@dataValidade, id_sac_status_licenca=6 where id=@id",
@@ -123,8 +125,9 @@ public sealed class LicencaService : ILicencaService
         int idStatusLicenca,
         CancellationToken cancellationToken = default)
     {
-        await using var conexao = _connections.CreateGestorLsiClick();
-        await conexao.OpenWithLabelAsync("GestorLsiClick", "GESTOR_LSICLICK", cancellationToken);
+        // sac_licenca existe só no banco Gestor (clicklite)
+        await using var conexao = _connections.CreateGestor();
+        await conexao.OpenWithLabelAsync("Gestor", "GESTOR", cancellationToken);
 
         var rows = await conexao.ExecuteAsync(
             "update sac_licenca set id_sac_status_licenca=@status where id=@id",
