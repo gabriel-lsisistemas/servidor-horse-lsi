@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
@@ -34,13 +35,23 @@ public sealed class CobraSaasClient : ICobraSaasClient
         PropertyNameCaseInsensitive = true
     };
 
+    /// <summary>Espera antes de cada nova tentativa quando a conexao com o Cobra nao abre.</summary>
+    private static readonly TimeSpan[] EsperasConexao =
+    [
+        TimeSpan.FromSeconds(2),
+        TimeSpan.FromSeconds(5),
+        TimeSpan.FromSeconds(10)
+    ];
+
     private readonly HttpClient _http;
     private readonly CobraSaasOptions _options;
+    private readonly ILogger<CobraSaasClient> _logger;
 
-    public CobraSaasClient(HttpClient http, IOptions<CobraSaasOptions> options)
+    public CobraSaasClient(HttpClient http, IOptions<CobraSaasOptions> options, ILogger<CobraSaasClient> logger)
     {
         _http = http;
         _options = options.Value;
+        _logger = logger;
     }
 
     public Task<CobraLoteResultado> EnviarPlanosAsync(
@@ -82,14 +93,9 @@ public sealed class CobraSaasClient : ICobraSaasClient
             [listaNome] = itens
         };
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, url);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", _options.RestKey);
-        request.Content = new StringContent(
-            JsonSerializer.Serialize(body, JsonOptions),
-            Encoding.UTF8,
-            "application/json");
+        var conteudo = JsonSerializer.Serialize(body, JsonOptions);
 
-        using var response = await _http.SendAsync(request, cancellationToken);
+        using var response = await EnviarComNovaTentativaAsync(url, method, conteudo, cancellationToken);
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
 
         if (!response.IsSuccessStatusCode)
@@ -102,6 +108,42 @@ public sealed class CobraSaasClient : ICobraSaasClient
         }
 
         return ParseEnvelope(json);
+    }
+
+    /// <summary>
+    /// Tenta de novo somente quando a conexao nao chegou a abrir (nada foi enviado). Queda no meio do
+    /// envio/resposta nao e repetida aqui: o Cobra pode ainda estar gravando o lote e duplicaria registros.
+    /// </summary>
+    private async Task<HttpResponseMessage> EnviarComNovaTentativaAsync(
+        string url,
+        string method,
+        string conteudo,
+        CancellationToken cancellationToken)
+    {
+        for (var tentativa = 0; ; tentativa++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", _options.RestKey);
+            request.Content = new StringContent(conteudo, Encoding.UTF8, "application/json");
+
+            try
+            {
+                return await _http.SendAsync(request, cancellationToken);
+            }
+            catch (HttpRequestException ex)
+                when (ex.InnerException is SocketException && tentativa < EsperasConexao.Length)
+            {
+                var espera = EsperasConexao[tentativa];
+                _logger.LogWarning(
+                    "Cobra {Metodo}: conexao nao abriu ({Erro}). Nova tentativa {Tentativa}/{Total} em {Segundos}s.",
+                    method,
+                    ex.Message,
+                    tentativa + 1,
+                    EsperasConexao.Length,
+                    espera.TotalSeconds);
+                await Task.Delay(espera, cancellationToken);
+            }
+        }
     }
 
     private string BuildUrl(string method)

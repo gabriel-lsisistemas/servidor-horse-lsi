@@ -216,17 +216,22 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         var payloadContas = parcelas.Select(MapConta).ToList();
 
         // Ordem: planos → clientes → contratos → parcelas
-        var resumoPlanos = await EnviarEmLotesAsync(payloadPlanos, _cobra.EnviarPlanosAsync, cancellationToken);
-        if (temIdOriginalPlano)
-            await GravarIdsPlanoAsync(conexao, resumoPlanos.Registros);
+        // Grava os ids a cada lote: se a conexao cair no meio, a proxima rodada continua de onde parou
+        var resumoPlanos = await EnviarEmLotesAsync(
+            payloadPlanos,
+            _cobra.EnviarPlanosAsync,
+            cancellationToken,
+            registros => temIdOriginalPlano ? GravarIdsPlanoAsync(conexao, registros) : Task.CompletedTask);
 
-        var resumoClientes = await EnviarEmLotesAsync(payloadClientes, _cobra.EnviarClientesAsync, cancellationToken);
-        await GravarIdsClienteAsync(conexao, resumoClientes.Registros, temPendenteCliente);
+        var resumoClientes = await EnviarEmLotesAsync(
+            payloadClientes,
+            _cobra.EnviarClientesAsync,
+            cancellationToken,
+            registros => GravarIdsClienteAsync(conexao, registros, temPendenteCliente));
 
         var resumoContratos = payloadContratos.Count == 0
             ? new CobraLoteResultado { Sucesso = true, Falhas = [], Registros = [] }
             : await EnviarEmLotesAsync(payloadContratos, _cobra.EnviarContratosAsync, cancellationToken);
-        await GravarIdsContratoAsync(conexao, resumoContratos.Registros);
 
         CobraLoteResultado resumoContas;
         if (payloadContas.Count == 0)
@@ -265,10 +270,18 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
                 var contasOk = payloadContas
                     .Where(c => contratosOk.Contains(Convert.ToInt32(c.GetValueOrDefault("id_click_contrato") ?? 0, CultureInfo.InvariantCulture)))
                     .ToList();
-                resumoContas = await EnviarEmLotesAsync(contasOk, _cobra.EnviarContasAsync, cancellationToken);
-                await GravarIdsContaAsync(conexao, resumoContas.Registros, temPendenteDetalhe);
+                resumoContas = await EnviarEmLotesAsync(
+                    contasOk,
+                    _cobra.EnviarContasAsync,
+                    cancellationToken,
+                    registros => GravarIdsContaAsync(conexao, registros, temPendenteDetalhe));
             }
         }
+
+        // So depois das parcelas: contrato com ID_ORIGINAL sai do incremental, e as parcelas dele que
+        // nao subiram (queda no meio) ficariam para tras.
+        if (resumoContas.Sucesso)
+            await GravarIdsContratoAsync(conexao, resumoContratos.Registros);
 
         var falhou = Falhou(resumoPlanos, resumoClientes, resumoContratos, resumoContas);
         return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
@@ -334,8 +347,11 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
 
         var payloadContas = parcelas.Select(MapConta).ToList();
         var temPendenteDetalhe = await ColunaExisteAsync(conexao, "CONTAS_DETALHE", "PENDENTE_COBRA");
-        var resumoContas = await EnviarEmLotesAsync(payloadContas, _cobra.EnviarContasAsync, cancellationToken);
-        await GravarIdsContaAsync(conexao, resumoContas.Registros, temPendenteDetalhe);
+        var resumoContas = await EnviarEmLotesAsync(
+            payloadContas,
+            _cobra.EnviarContasAsync,
+            cancellationToken,
+            registros => GravarIdsContaAsync(conexao, registros, temPendenteDetalhe));
 
         return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
@@ -353,7 +369,8 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
     private async Task<CobraLoteResultado> EnviarEmLotesAsync(
         List<Dictionary<string, object?>> itens,
         Func<IReadOnlyList<Dictionary<string, object?>>, CancellationToken, Task<CobraLoteResultado>> enviar,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<IReadOnlyList<Dictionary<string, object?>>, Task>? aposLote = null)
     {
         var agregado = new CobraLoteResultado
         {
@@ -370,6 +387,8 @@ public sealed class CobraSaasReplicadorService : ICobraSaasReplicadorService
         {
             var lote = itens.Skip(i).Take(batchSize).ToList();
             var resultado = await enviar(lote, cancellationToken);
+            if (aposLote is not null && resultado.Registros.Count > 0)
+                await aposLote(resultado.Registros);
             agregado = Somar(agregado, resultado);
             if (!resultado.Sucesso)
                 _logger.LogWarning("Falha ao enviar lote Cobra: {Erro}", resultado.Erro);
