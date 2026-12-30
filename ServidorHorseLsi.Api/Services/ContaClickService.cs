@@ -24,8 +24,8 @@ public interface IContaClickService
 }
 
 /// <summary>
-/// Integração Cobra → Click: apaga parcelas em aberto e gera as novas.
-/// Não apaga parcela paga nem parcela vigente Asaas (pay_ futuro).
+/// Integração Cobra → Click: atualiza a parcela que já existe e inclui a que falta.
+/// Não apaga parcela nenhuma do Click.
 /// INTEGRADO = N para o Click processar localmente.
 /// </summary>
 public sealed class ContaClickService : IContaClickService
@@ -363,7 +363,6 @@ public sealed class ContaClickService : IContaClickService
 
         await using var tx = conexao.BeginTransaction();
         var resultados = new List<Dictionary<string, object?>>();
-        var apagadas = 0;
 
         try
         {
@@ -376,9 +375,6 @@ public sealed class ContaClickService : IContaClickService
                     new { formaPagamento, id = idClickContrato },
                     tx);
             }
-
-            var idsPreservar = await ColetarIdsPreservarAsync(conexao, tx, idClickContrato, parcelas);
-            apagadas = await ApagarParcelasAbertasAsync(conexao, tx, idClickContrato, idsPreservar);
 
             var numeroDocumento = ReadString(root, "numero_documento", "NUMERO_DOCUMENTO");
             if (string.IsNullOrWhiteSpace(numeroDocumento))
@@ -443,110 +439,12 @@ public sealed class ContaClickService : IContaClickService
         return new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["status"] = "1",
-            ["erro"] = "Parcelas recriadas no Click.",
+            ["erro"] = "Parcelas gravadas no Click.",
             ["id_click"] = idClickContrato,
-            ["apagadas"] = apagadas,
+            ["apagadas"] = 0,
             ["processadas"] = resultados.Count,
             ["parcelas"] = resultados
         };
-    }
-
-    private static async Task<HashSet<int>> ColetarIdsPreservarAsync(
-        SqlConnection conexao,
-        SqlTransaction tx,
-        int idContrato,
-        List<JsonElement> parcelas)
-    {
-        var ids = new HashSet<int>();
-
-        var pagas = await conexao.QueryAsync<int>(
-            """
-            SELECT d.ID
-            FROM CONTAS_DETALHE d
-            INNER JOIN CONTAS_PARCELAS p ON p.ID = d.ID_CONTAS_PARCELAS
-            WHERE p.ID_CONTRATO = @idContrato
-              AND d.ID_SITUACAO_PARCELA = @pago
-            """,
-            new { idContrato, pago = SituacaoPago },
-            tx);
-
-        foreach (var id in pagas)
-            ids.Add(id);
-
-        foreach (var parcela in parcelas)
-        {
-            if (!ReadBool(parcela, "preservar"))
-                continue;
-
-            var contaId = ReadInt(parcela, "conta_id", "ID_ORIGINAL", "id_cobra");
-            var idDetalhePayload = ReadInt(parcela, "id_click", "ID", "id_click_detalhe");
-            var vencimento = ReadDate(parcela, "dt_vencimento", "DATA_VENCIMENTO") ?? DateTime.Today;
-            var existente = await LocalizarDetalheAsync(
-                conexao, tx, idContrato, contaId, idDetalhePayload, vencimento);
-
-            if (existente is not null)
-            {
-                var id = GetDynamicInt(existente, "ID");
-                if (id > 0)
-                    ids.Add(id);
-            }
-        }
-
-        return ids;
-    }
-
-    private static async Task<int> ApagarParcelasAbertasAsync(
-        SqlConnection conexao,
-        SqlTransaction tx,
-        int idContrato,
-        HashSet<int> idsPreservar)
-    {
-        var preservar = idsPreservar.Count == 0 ? new[] { 0 } : idsPreservar.ToArray();
-
-        var detalhes = (await conexao.QueryAsync<(int Id, int IdParcelas)>(
-            """
-            SELECT d.ID AS Id, d.ID_CONTAS_PARCELAS AS IdParcelas
-            FROM CONTAS_DETALHE d
-            INNER JOIN CONTAS_PARCELAS p ON p.ID = d.ID_CONTAS_PARCELAS
-            WHERE p.ID_CONTRATO = @idContrato
-              AND d.ID_SITUACAO_PARCELA <> @pago
-              AND d.ID NOT IN @preservar
-            """,
-            new { idContrato, pago = SituacaoPago, preservar },
-            tx)).ToList();
-
-        if (detalhes.Count == 0)
-            return 0;
-
-        var idsDetalhe = detalhes.Select(d => d.Id).Distinct().ToArray();
-        var idsParcelas = detalhes.Select(d => d.IdParcelas).Distinct().ToArray();
-
-        await conexao.ExecuteAsync(
-            "DELETE FROM CONTAS_PAGAMENTO WHERE ID_CONTAS_DETALHES IN @idsDetalhe",
-            new { idsDetalhe },
-            tx);
-
-        await conexao.ExecuteAsync(
-            "DELETE FROM CONTAS_DETALHE WHERE ID IN @idsDetalhe",
-            new { idsDetalhe },
-            tx);
-
-        // Um por vez: a trigger TGR_CONTAS_PARCELAS só aceita uma linha por comando
-        foreach (var idParcelas in idsParcelas)
-        {
-            await conexao.ExecuteAsync(
-                """
-                DELETE FROM CONTAS_PARCELAS
-                WHERE ID = @idParcelas
-                  AND NOT EXISTS (
-                      SELECT 1 FROM CONTAS_DETALHE d WHERE d.ID_CONTAS_PARCELAS = CONTAS_PARCELAS.ID
-                  )
-                """,
-                new { idParcelas },
-                tx);
-        }
-
-        return idsDetalhe.Length;
     }
 
     private async Task<Dictionary<string, object?>> GerarParcelaAsync(

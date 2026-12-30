@@ -16,8 +16,8 @@ public sealed class ContaClickController : ControllerBase
     public ContaClickController(IContaClickService contas) => _contas = contas;
 
     /// <summary>
-    /// Recebe parcelas do Cobra: apaga as em aberto no Click e gera as novas (INTEGRADO = N).
-    /// Nao apaga parcela paga nem parcela vigente Asaas.
+    /// Recebe parcelas do Cobra: atualiza a que já existe e inclui a que falta.
+    /// Nao apaga parcela do Click.
     /// </summary>
     [HttpPost("parcelas")]
     public async Task<IActionResult> Parcelas(CancellationToken cancellationToken)
